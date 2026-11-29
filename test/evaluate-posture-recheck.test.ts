@@ -195,6 +195,8 @@ describe('/evaluate re-reads the acting agent posture inside the decision transa
         assert.equal(s.status, 200, JSON.stringify(s.json))
       })
       assert.equal(e.json.verdict, 'deny', JSON.stringify(e.json))
+      assert.equal(e.json.effective_verdict, 'deny', JSON.stringify(e.json))
+      assert.equal(e.json.enforced, true)
       assert.deepEqual(e.json.violations, ['agent_suspended'])
       assert.equal(spendUsed(tenant.id, agent), 0)
       const { evaluation, receipt } = records(tenant.id, e.json.evaluation_id)

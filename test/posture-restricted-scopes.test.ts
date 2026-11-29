@@ -13,6 +13,7 @@ import { initGatewayIdentity } from '../src/gateway/identity.js'
 import { authMiddleware, createTenant } from '../src/auth/api-keys.js'
 import { gatewayRouter, actingAgentPostureDenial, parseRestrictedScopes } from '../src/gateway/enforce.js'
 import { initModeConfigTable, setMode } from '../src/gateway/simulation/mode-config.js'
+import { ENFORCEMENT_MODES } from '../src/gateway/simulation/modes.js'
 
 let dbPath: string
 let server: Server
@@ -20,6 +21,7 @@ let baseUrl: string
 const realFetch = globalThis.fetch
 let entered: (() => void) | null = null
 let release: Promise<void> | null = null
+let entityCalls = 0
 
 before(async () => {
   dbPath = join(tmpdir(), `posture-scopes-${randomUUID()}.db`)
@@ -37,6 +39,7 @@ before(async () => {
   })
   globalThis.fetch = (async (input: any, init?: any) => {
     if (String(input).startsWith('https://entity.example/')) {
+      entityCalls++
       entered?.()
       if (release) await release
       return { ok: true, json: async () => ({ status: 'active' }) } as any
@@ -164,7 +167,7 @@ const malformedStored: Array<[string, string | null]> = [
 ]
 
 describe('/evaluate denies a restricted agent whose stored scope list cannot be read', () => {
-  for (const mode of ['observe', 'enforce'] as const) {
+  for (const mode of ENFORCEMENT_MODES) {
     for (const [label, stored] of malformedStored) {
       it(`mode ${mode}, stored ${label}: deny, no debit, deny receipt`, async () => {
         const { tenant, apiKey, agent } = setup(`stored-${mode}-${label.replace(/\W+/g, '-')}`)
@@ -174,6 +177,8 @@ describe('/evaluate denies a restricted agent whose stored scope list cannot be 
         const e = await post(apiKey, '/evaluate', evalBody(agent))
         assert.equal(e.status, 200, JSON.stringify(e.json))
         assert.equal(e.json.verdict, 'deny', JSON.stringify(e.json))
+        assert.equal(e.json.effective_verdict, 'deny', JSON.stringify(e.json))
+        assert.equal(e.json.enforced, true)
         assert.deepEqual(e.json.violations, ['posture_unreadable'])
         assert.equal(spendUsed(tenant.id, agent), 0)
         assert.deepEqual(receipt(tenant.id, e.json.evaluation_id), { verdict: 'deny', reason_code: 'posture_unreadable' })
@@ -181,8 +186,21 @@ describe('/evaluate denies a restricted agent whose stored scope list cannot be 
     }
   }
 
-  it('a malformed list written during the wait is denied by the decision transaction', async () => {
-    const { tenant, apiKey, agent } = setup('stored-during-wait', true)
+  it('an unreadable posture is refused on arrival, before the entity verification call', async () => {
+    const { tenant, apiKey, agent } = setup('stored-before-entity', true)
+    getDB().prepare(`UPDATE agents SET status = 'restricted', restricted_scopes = '"data"' WHERE tenant_id = ? AND agent_id = ?`)
+      .run(tenant.id, agent)
+    const before = entityCalls
+    const e = await post(apiKey, '/evaluate', evalBody(agent))
+    assert.equal(e.json.verdict, 'deny', JSON.stringify(e.json))
+    assert.deepEqual(e.json.violations, ['posture_unreadable'])
+    assert.equal(entityCalls, before, 'the entity endpoint was not called')
+  })
+
+  for (const mode of ENFORCEMENT_MODES) {
+  it(`mode ${mode}: a malformed list written during the wait is denied by the decision transaction`, async () => {
+    const { tenant, apiKey, agent } = setup(`stored-during-wait-${mode}`, true)
+    setMode({ tenantId: tenant.id, mode })
     let open!: () => void
     release = new Promise<void>((r) => { open = r })
     const inFlight = new Promise<void>((r) => { entered = r })
@@ -198,10 +216,13 @@ describe('/evaluate denies a restricted agent whose stored scope list cannot be 
     }
     const e = await within(pending, 'the evaluate response')
     assert.equal(e.json.verdict, 'deny', JSON.stringify(e.json))
+    assert.equal(e.json.effective_verdict, 'deny', JSON.stringify(e.json))
+    assert.equal(e.json.enforced, true)
     assert.deepEqual(e.json.violations, ['posture_unreadable'])
     assert.equal(spendUsed(tenant.id, agent), 0)
     assert.equal(receipt(tenant.id, e.json.evaluation_id).reason_code, 'posture_unreadable')
   })
+  }
 })
 
 describe('the posture predicate', () => {
