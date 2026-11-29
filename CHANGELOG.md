@@ -32,7 +32,7 @@ Known limits, stated on purpose:
 - `/evaluate` denies a restricted agent whose stored list is missing or cannot be read as that shape, with the reason `posture_unreadable`, in every enforcement mode. The denial records the evaluation, mints a deny receipt and debits nothing. The check on arrival and the check inside the decision transaction use the same predicate.
 - Mandatory posture denials (`agent_suspended`, `scope_restricted`, `posture_unreadable`, and an agent no longer active at the decision) now also return `effective_verdict: "deny"` and `enforced: true`, so a caller that acts on `effective_verdict` stops.
 
-**Upgrading.** A restricted agent whose stored list has an unsupported shape is denied every action after the upgrade, until its posture is set again with a valid list. This is intended. To find such agents, look for rows in `agents` with `status = 'restricted'` whose `restricted_scopes` is not a JSON array of non-empty strings.
+**Upgrading.** After the upgrade, `/evaluate` denies every request for a restricted agent whose stored list has an unsupported shape, until its posture is set again with a valid list. This is intended. To find such agents, look for rows in `agents` with `status = 'restricted'` whose `restricted_scopes` is not a JSON array of non-empty strings.
 
 This release is 0.5.1 with this fix only.
 
