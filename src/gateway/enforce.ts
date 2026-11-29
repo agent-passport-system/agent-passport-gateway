@@ -413,6 +413,34 @@ export function checkBoundAuthorityChain(
   return { ok: true }
 }
 
+/**
+ * The acting agent's posture as a deny reason, or null when the posture allows the scope.
+ * /evaluate checks posture once when the request arrives and then awaits network and module
+ * loads before it decides. The decision transaction calls this on a fresh read of the agent
+ * row, so a posture change that committed during those awaits is part of the decision.
+ * Anything other than active, or restricted with the scope not restricted, denies. A missing
+ * row denies.
+ */
+export function actingAgentPostureDenial(
+  row: { status?: string | null; restricted_scopes?: string | null } | null | undefined,
+  scopeRequired: string,
+): { code: string; reason: string } | null {
+  if (!row) return { code: 'agent_not_active', reason: 'Agent not found at decision time' }
+  if (row.status === 'active') return null
+  if (row.status === 'suspended') return { code: 'agent_suspended', reason: 'Agent suspended' }
+  if (row.status === 'restricted') {
+    if (!row.restricted_scopes) return null
+    try {
+      const restricted: string[] = JSON.parse(row.restricted_scopes)
+      if (restricted.includes(scopeRequired) || restricted.some(rs => scopeRequired.startsWith(rs + ':'))) {
+        return { code: 'scope_restricted', reason: `Scope "${scopeRequired}" restricted by posture` }
+      }
+    } catch { /* invalid JSON in restricted_scopes: same as the arrival check, proceed */ }
+    return null
+  }
+  return { code: 'agent_not_active', reason: `Agent not active (status: ${row.status})` }
+}
+
 export const gatewayRouter = Router()
 
 // ═══════════════════════════════════════
@@ -670,6 +698,19 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
   }
 
   const evalResult = db.transaction(() => {
+    // The acting agent's posture was checked when the request arrived, before the awaits above.
+    // Read it again here, inside the write transaction, so the decision and any spend debit use
+    // the posture that is committed now. A denial here records the evaluation and debits nothing.
+    const agentNow = db.prepare(`SELECT status, restricted_scopes FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+      .get(tenant.id, agent_id) as any
+    const postureDenial = actingAgentPostureDenial(agentNow, scope_required)
+    if (postureDenial) {
+      const durationMs = Date.now() - start
+      db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', postureDenial.reason, durationMs, deriveTaskClass(action_type))
+      return { verdict: 'deny', reason: postureDenial.reason, violations: [postureDenial.code], durationMs, delegation: null, postureDenial }
+    }
+
     const delegation = db.prepare(`
       SELECT * FROM delegations
       WHERE tenant_id = ? AND child_agent_id = ? AND status = 'active'
@@ -801,10 +842,21 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
       applyChainSpend(db, chainRows, estimated_cost, inc_cents)
     }
 
-    return { verdict, reason, violations, durationMs, delegation }
+    return { verdict, reason, violations, durationMs, delegation, postureDenial: null }
   }).immediate()
 
   const { verdict, reason, violations, durationMs, delegation } = evalResult
+
+  // A posture denial is answered exactly as the arrival check answers it: a deny that no
+  // enforcement mode turns into a permit.
+  if (evalResult.postureDenial) {
+    mintEvaluationReceipt({
+      tenantId: tenant.id, agentId: agent_id, evaluationId: evalId,
+      verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
+      reason: evalResult.postureDenial.code, delegationId: null,
+    })
+    return res.json({ evaluation_id: evalId, verdict: 'deny', reason, violations, duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required } })
+  }
 
   // ── G-D1: apply the enforcement mode ──────────────────────────────
   // `verdict` above is the RAW policy decision (a violation is a violation,
