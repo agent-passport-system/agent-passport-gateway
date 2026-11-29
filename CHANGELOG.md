@@ -24,6 +24,15 @@ Known limits, stated on purpose:
 
 **Upgrading.** Startup creates `wallet_ops`, `wallet_op_reservations`, `wallet_op_attempts` and `wallet_frontiers`, although the lifecycle is off. The refusal text for a send while `NANO_WALLET_SEND_ENABLED` is unset no longer says budgets are in USD. A new dependency, `@noble/hashes`, is pinned at 1.8.0.
 
+## 0.5.1 (2026-11-29)
+
+**Security: `/evaluate` could permit for an agent whose posture changed before the decision (GHSA-hmgp-5r2x-33ww).** `POST /api/v1/evaluate` read the acting agent's `status` and `restricted_scopes` when the request arrived, then waited on the entity verification call, a module load and the freshness gate before it decided. The decision transaction read the delegation and every grantor on its chain again, but not the acting agent. So an agent suspended, frozen, revoked through its status, or restricted for the requested scope while a request was waiting could still get a permit, and the spend was debited. Each request in flight was affected on its own.
+
+- The decision transaction now reads the acting agent's row first. It denies unless the agent is active, or restricted with the requested scope not in its restricted list. A missing row or any other status denies.
+- That denial records the evaluation, mints a deny receipt and debits nothing. It is returned before the enforcement mode is applied, so `observe` and `warn` do not turn it into a permit, the same as the check when the request arrives.
+
+This release is 0.5.0 with this fix only. It does not include the Nano payment lifecycle work listed under Unreleased on the main branch.
+
 ## 0.5.0 (2026-11-11)
 
 **BREAKING: Nano publishing is disabled.** Agent wallet sends, receives and settlement payouts now refuse to publish, even when their feature switches are enabled. These paths stop before deriving a private key or contacting a Nano node. If a send has already debited a delegation budget, the debit is reversed and the attempt is recorded as failed.
