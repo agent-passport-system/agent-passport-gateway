@@ -129,17 +129,28 @@ describe('posture route refuses a restricted scope list it cannot enforce', () =
     assert.equal(agentRow(tenant.id, agent).status, 'active')
   })
 
-  it('a valid list is stored and enforced: the restricted scope denies, another scope permits', async () => {
-    const { tenant, apiKey, agent } = setup('route-valid')
+  it('a valid list that covers the scope is stored and denies it', async () => {
+    const { tenant, apiKey, agent } = setup('route-valid-deny')
     const r = await post(apiKey, `/agents/${agent}/posture`, { status: 'restricted', reason: 'test', restricted_scopes: ['data'] })
     assert.equal(r.status, 200, JSON.stringify(r.json))
+    assert.deepEqual(agentRow(tenant.id, agent), { status: 'restricted', restricted_scopes: '["data"]' })
     setMode({ tenantId: tenant.id, mode: 'enforce' })
     const denied = await post(apiKey, '/evaluate', evalBody(agent))
     assert.equal(denied.json.verdict, 'deny')
     assert.deepEqual(denied.json.violations, ['scope_restricted'])
     assert.equal(spendUsed(tenant.id, agent), 0)
-    const other = await post(apiKey, '/evaluate', { agent_id: agent, action_type: 'database:read', scope_required: 'database:read', estimated_cost: 0 })
-    assert.notEqual(other.json.violations?.includes('scope_restricted'), true)
+  })
+
+  it('a valid list that does not cover the scope permits it in enforce mode, and debits', async () => {
+    const { tenant, apiKey, agent } = setup('route-valid-permit')
+    const r = await post(apiKey, `/agents/${agent}/posture`, { status: 'restricted', reason: 'test', restricted_scopes: ['data:write'] })
+    assert.equal(r.status, 200, JSON.stringify(r.json))
+    setMode({ tenantId: tenant.id, mode: 'enforce' })
+    const permitted = await post(apiKey, '/evaluate', evalBody(agent))
+    assert.equal(permitted.json.verdict, 'permit', JSON.stringify(permitted.json))
+    assert.equal((permitted.json.violations ?? []).length, 0)
+    assert.equal(spendUsed(tenant.id, agent), 5)
+    assert.deepEqual(receipt(tenant.id, permitted.json.evaluation_id).verdict, 'permit')
   })
 })
 
