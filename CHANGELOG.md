@@ -24,6 +24,18 @@ Known limits, stated on purpose:
 
 **Upgrading.** Startup creates `wallet_ops`, `wallet_op_reservations`, `wallet_op_attempts` and `wallet_frontiers`, although the lifecycle is off. The refusal text for a send while `NANO_WALLET_SEND_ENABLED` is unset no longer says budgets are in USD. A new dependency, `@noble/hashes`, is pinned at 1.8.0.
 
+## 0.5.2 (2026-11-29)
+
+**Security: a restricted scope list in an unsupported shape was accepted without reliably enforcing the restriction (GHSA-hqhm-wjfq-f87f).** `POST /api/v1/agents/:agentId/posture` with `status: restricted` accepted any truthy `restricted_scopes` value, stored it and answered 200. `/evaluate` applied the restriction reliably only when the stored value was an array of strings. For other shapes, such as a string or an object, whether a requested scope was restricted depended on the value, and in many cases nothing was restricted while the posture call had reported success.
+
+- The posture route now requires `restricted_scopes` as a non-empty array of non-empty strings for `status: restricted`, and answers 400 otherwise. Scope matching is unchanged: an entry restricts the scope it names and every scope that starts with it followed by `:`.
+- `/evaluate` denies a restricted agent whose stored list is missing or cannot be read as that shape, with the reason `posture_unreadable`, in every enforcement mode. The denial records the evaluation, mints a deny receipt and debits nothing. The check on arrival and the check inside the decision transaction use the same predicate.
+- Mandatory posture denials (`agent_suspended`, `scope_restricted`, `posture_unreadable`, and an agent no longer active at the decision) now also return `effective_verdict: "deny"` and `enforced: true`, so a caller that acts on `effective_verdict` stops.
+
+**Upgrading.** A restricted agent whose stored list has an unsupported shape is denied every action after the upgrade, until its posture is set again with a valid list. This is intended. To find such agents, look for rows in `agents` with `status = 'restricted'` whose `restricted_scopes` is not a JSON array of non-empty strings.
+
+This release is 0.5.1 with this fix only.
+
 ## 0.5.1 (2026-11-29)
 
 **Security: `/evaluate` could permit for an agent whose posture changed before the decision (GHSA-hmgp-5r2x-33ww).** `POST /api/v1/evaluate` read the acting agent's `status` and `restricted_scopes` when the request arrived, then waited on the entity verification call, a module load and the freshness gate before it decided. The decision transaction read the delegation and every grantor on its chain again, but not the acting agent. So an agent suspended, frozen, revoked through its status, or restricted for the requested scope while a request was waiting could still get a permit, and the spend was debited. Each request in flight was affected on its own.
