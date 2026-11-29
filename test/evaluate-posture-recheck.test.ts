@@ -13,6 +13,8 @@ import { initDB, getDB } from '../src/db/schema.js'
 import { initGatewayIdentity } from '../src/gateway/identity.js'
 import { authMiddleware, createTenant } from '../src/auth/api-keys.js'
 import { gatewayRouter, actingAgentPostureDenial } from '../src/gateway/enforce.js'
+import { initModeConfigTable, setMode } from '../src/gateway/simulation/mode-config.js'
+import { ENFORCEMENT_MODES } from '../src/gateway/simulation/modes.js'
 
 let dbPath: string
 let server: Server
@@ -25,6 +27,7 @@ before(async () => {
   dbPath = join(tmpdir(), `evaluate-posture-${randomUUID()}.db`)
   initDB(dbPath)
   initGatewayIdentity()
+  initModeConfigTable()
   const app = express()
   app.use(express.json())
   app.use('/api/v1', authMiddleware, gatewayRouter)
@@ -92,12 +95,25 @@ async function evaluateWithChangeDuringWait(apiKey: string, agent: string, chang
   release = new Promise<void>((r) => { open = r })
   const inFlight = new Promise<void>((r) => { entered = r })
   const pending = post(apiKey, '/evaluate', body(agent))
-  await inFlight
-  await change()
-  open()
-  const result = await pending
-  release = null; entered = null
-  return result
+  pending.catch(() => {})
+  try {
+    await within(inFlight, 'the request to reach the entity check')
+    await change()
+  } finally {
+    // Always let the held request go, so a failed step cannot leave it waiting.
+    open()
+    release = null; entered = null
+  }
+  return within(pending, 'the evaluate response')
+}
+
+/** Bounded wait: a step that never completes fails the test instead of hanging it. */
+function within<T>(p: Promise<T>, what: string, ms = 5000): Promise<T> {
+  let timer: NodeJS.Timeout
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms waiting for ${what}`)), ms)
+  })
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer)) as Promise<T>
 }
 
 describe('/evaluate re-reads the acting agent posture inside the decision transaction', () => {
@@ -168,6 +184,40 @@ describe('/evaluate re-reads the acting agent posture inside the decision transa
     const { evaluation, receipt } = records(tenant.id, e.json.evaluation_id)
     assert.equal(evaluation.verdict, 'permit')
     assert.equal(receipt.verdict, 'permit')
+  })
+
+  for (const mode of ENFORCEMENT_MODES) {
+    it(`mode ${mode}: a suspension during the wait is a deny, with no debit and a deny receipt`, async () => {
+      const { tenant, apiKey, agent } = setup(`mode-${mode}`)
+      setMode({ tenantId: tenant.id, mode })
+      const e = await evaluateWithChangeDuringWait(apiKey, agent, async () => {
+        const s = await post(apiKey, `/agents/${agent}/posture`, { status: 'suspended', reason: 'test' })
+        assert.equal(s.status, 200, JSON.stringify(s.json))
+      })
+      assert.equal(e.json.verdict, 'deny', JSON.stringify(e.json))
+      assert.deepEqual(e.json.violations, ['agent_suspended'])
+      assert.equal(spendUsed(tenant.id, agent), 0)
+      const { evaluation, receipt } = records(tenant.id, e.json.evaluation_id)
+      assert.equal(evaluation.verdict, 'deny')
+      assert.equal(receipt.verdict, 'deny')
+      assert.equal(receipt.reason_code, 'agent_suspended')
+    })
+  }
+
+  it('agent row removed during the wait: deny, no debit, evaluation and deny receipt recorded', async () => {
+    const { tenant, apiKey, agent } = setup('removed')
+    const e = await evaluateWithChangeDuringWait(apiKey, agent, () => {
+      const r = getDB().prepare(`DELETE FROM agents WHERE tenant_id = ? AND agent_id = ?`).run(tenant.id, agent)
+      assert.equal(r.changes, 1)
+    })
+    assert.equal(e.status, 200, JSON.stringify(e.json))
+    assert.equal(e.json.verdict, 'deny', JSON.stringify(e.json))
+    assert.deepEqual(e.json.violations, ['agent_not_active'])
+    assert.equal(spendUsed(tenant.id, agent), 0)
+    const { evaluation, receipt } = records(tenant.id, e.json.evaluation_id)
+    assert.equal(evaluation.verdict, 'deny')
+    assert.equal(receipt.verdict, 'deny')
+    assert.equal(receipt.reason_code, 'agent_not_active')
   })
 
   it('status unavailable fails closed', () => {
