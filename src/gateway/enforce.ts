@@ -541,7 +541,9 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
       verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
       reason: arrivalPosture.code, delegationId: null,
     })
-    return res.json({ evaluation_id: evalId, verdict: 'deny', reason: arrivalPosture.reason, violations: [arrivalPosture.code], duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required } })
+    // A posture denial applies in every enforcement mode, so the response says so in
+    // effective_verdict and enforced as well, for callers that act on those fields.
+    return res.json({ evaluation_id: evalId, verdict: 'deny', reason: arrivalPosture.reason, violations: [arrivalPosture.code], duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
   }
   if (agent.status !== 'active' && agent.status !== 'restricted') {
     return res.status(404).json({ error: `Agent "${agent_id}" not active (status: ${agent.status})` })
@@ -854,7 +856,7 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
       verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
       reason: evalResult.postureDenial.code, delegationId: null,
     })
-    return res.json({ evaluation_id: evalId, verdict: 'deny', reason, violations, duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required } })
+    return res.json({ evaluation_id: evalId, verdict: 'deny', reason, violations, duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
   }
 
   // ── G-D1: apply the enforcement mode ──────────────────────────────
