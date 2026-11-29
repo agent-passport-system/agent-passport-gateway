@@ -414,12 +414,23 @@ export function checkBoundAuthorityChain(
 }
 
 /**
+ * A restricted scope list as the posture route accepts it: a non-empty array of non-empty
+ * strings. Anything else, including a value that is not JSON, returns null.
+ */
+export function parseRestrictedScopes(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null
+  if (!value.every(v => typeof v === 'string' && v.trim() !== '')) return null
+  return value as string[]
+}
+
+/**
  * The acting agent's posture as a deny reason, or null when the posture allows the scope.
- * /evaluate checks posture once when the request arrives and then awaits network and module
- * loads before it decides. The decision transaction calls this on a fresh read of the agent
- * row, so a posture change that committed during those awaits is part of the decision.
+ * /evaluate calls this when the request arrives and again inside the decision transaction on a
+ * fresh read of the agent row, so a posture change that committed during the awaits between
+ * them is part of the decision. Both calls use this one predicate.
  * Anything other than active, or restricted with the scope not restricted, denies. A missing
- * row denies.
+ * row denies. A restricted agent whose stored scope list is missing or cannot be read as a
+ * non-empty array of non-empty strings denies, because its restriction cannot be applied.
  */
 export function actingAgentPostureDenial(
   row: { status?: string | null; restricted_scopes?: string | null } | null | undefined,
@@ -429,13 +440,15 @@ export function actingAgentPostureDenial(
   if (row.status === 'active') return null
   if (row.status === 'suspended') return { code: 'agent_suspended', reason: 'Agent suspended' }
   if (row.status === 'restricted') {
-    if (!row.restricted_scopes) return null
-    try {
-      const restricted: string[] = JSON.parse(row.restricted_scopes)
-      if (restricted.includes(scopeRequired) || restricted.some(rs => scopeRequired.startsWith(rs + ':'))) {
-        return { code: 'scope_restricted', reason: `Scope "${scopeRequired}" restricted by posture` }
-      }
-    } catch { /* invalid JSON in restricted_scopes: same as the arrival check, proceed */ }
+    let parsed: unknown = null
+    try { parsed = row.restricted_scopes ? JSON.parse(row.restricted_scopes) : null } catch { parsed = null }
+    const restricted = parseRestrictedScopes(parsed)
+    if (!restricted) {
+      return { code: 'posture_unreadable', reason: 'Agent is restricted but its restricted scope list cannot be read' }
+    }
+    if (restricted.includes(scopeRequired) || restricted.some(rs => scopeRequired.startsWith(rs + ':'))) {
+      return { code: 'scope_restricted', reason: `Scope "${scopeRequired}" restricted by posture` }
+    }
     return null
   }
   return { code: 'agent_not_active', reason: `Agent not active (status: ${row.status})` }
@@ -514,35 +527,21 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
     return res.status(404).json({ error: `Agent "${agent_id}" not found` })
   }
 
-  // Posture enforcement: suspended → deny all, restricted → deny restricted scopes
-  if (agent.status === 'suspended') {
+  // Posture enforcement on arrival, with the same predicate the decision transaction applies:
+  // suspended denies, restricted denies its restricted scopes, and a restricted agent whose
+  // scope list cannot be read denies. Any other status keeps the 404 below.
+  const arrivalPosture = actingAgentPostureDenial(agent, scope_required)
+  if (arrivalPosture && arrivalPosture.code !== 'agent_not_active') {
     const evalId = randomUUID()
     const durationMs = Date.now() - start
     db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', 'Agent suspended', durationMs, deriveTaskClass(action_type))
+      .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', arrivalPosture.reason, durationMs, deriveTaskClass(action_type))
     mintEvaluationReceipt({
       tenantId: tenant.id, agentId: agent_id, evaluationId: evalId,
       verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
-      reason: 'agent_suspended', delegationId: null,
+      reason: arrivalPosture.code, delegationId: null,
     })
-    return res.json({ evaluation_id: evalId, verdict: 'deny', reason: 'Agent suspended', violations: ['agent_suspended'], duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required } })
-  }
-  if (agent.status === 'restricted' && agent.restricted_scopes) {
-    try {
-      const restrictedScopes: string[] = JSON.parse(agent.restricted_scopes)
-      if (restrictedScopes.includes(scope_required) || restrictedScopes.some(rs => scope_required.startsWith(rs + ':'))) {
-        const evalId = randomUUID()
-        const durationMs = Date.now() - start
-        db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-          .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', `Scope "${scope_required}" restricted by posture`, durationMs, deriveTaskClass(action_type))
-        mintEvaluationReceipt({
-          tenantId: tenant.id, agentId: agent_id, evaluationId: evalId,
-          verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
-          reason: 'scope_restricted', delegationId: null,
-        })
-        return res.json({ evaluation_id: evalId, verdict: 'deny', reason: `Scope "${scope_required}" restricted by posture`, violations: ['scope_restricted'], duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required } })
-      }
-    } catch { /* invalid JSON in restricted_scopes — proceed */ }
+    return res.json({ evaluation_id: evalId, verdict: 'deny', reason: arrivalPosture.reason, violations: [arrivalPosture.code], duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required } })
   }
   if (agent.status !== 'active' && agent.status !== 'restricted') {
     return res.status(404).json({ error: `Agent "${agent_id}" not active (status: ${agent.status})` })
@@ -3010,8 +3009,8 @@ gatewayRouter.post('/agents/:agentId/posture', (req: any, res) => {
   if (!['active', 'restricted', 'suspended'].includes(status)) {
     return res.status(400).json({ error: 'status must be active, restricted, or suspended' })
   }
-  if (status === 'restricted' && !restricted_scopes) {
-    return res.status(400).json({ error: 'restricted status requires restricted_scopes array' })
+  if (status === 'restricted' && !parseRestrictedScopes(restricted_scopes)) {
+    return res.status(400).json({ error: 'restricted status requires restricted_scopes as a non-empty array of non-empty strings' })
   }
 
   const db = getDB()
