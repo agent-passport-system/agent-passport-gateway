@@ -61,35 +61,20 @@ export function getCurrentEpoch(tenantId: string, kind: EpochSubjectKind, subjec
   return Number.isFinite(n) && n >= 0 ? n : 0
 }
 
-/**
- * Bump a subject's epoch by one, persist it, sign the bump record, and emit to
- * both sinks. This is the primary revocation-propagation action: after a bump,
- * every token minted at the prior epoch is stale at the sink.
- *
- * Monotonic: the stored value only ever increases. Concurrent bumps are
- * serialized by the surrounding transaction the caller is expected to hold; the
- * read-then-write here is wrapped in an IMMEDIATE transaction for safety.
- */
-export function bumpEpoch(
+// Write one epoch bump in the caller's open transaction and sign its record. No event leaves here.
+function writeBump(
   tenantId: string,
   kind: EpochSubjectKind,
   subjectId: string,
   opts: { reason: string; bumpedBy: string },
 ): EpochBumpRecord {
   const db = getDB()
-  const key = configKey(tenantId, kind, subjectId)
-
-  const txn = db.transaction(() => {
-    const current = getCurrentEpoch(tenantId, kind, subjectId)
-    const next = current + 1
-    db.prepare(
-      `INSERT INTO gateway_config (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(key, String(next))
-    return { current, next }
-  })
-  const { current, next } = txn.immediate()
-
+  const current = getCurrentEpoch(tenantId, kind, subjectId)
+  const next = current + 1
+  db.prepare(
+    `INSERT INTO gateway_config (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(configKey(tenantId, kind, subjectId), String(next))
   const unsigned = {
     type: 'epoch_bump' as const,
     tenantId,
@@ -101,23 +86,58 @@ export function bumpEpoch(
     bumpedBy: opts.bumpedBy,
     bumpedAt: new Date().toISOString(),
   }
-  const signature = getGatewayIdentity().sign(unsigned)
-  const record: EpochBumpRecord = { ...unsigned, signature }
+  return { ...unsigned, signature: getGatewayIdentity().sign(unsigned) }
+}
 
+function publishBump(record: EpochBumpRecord): void {
   emitRevocationEvent(
-    tenantId,
+    record.tenantId,
     'epoch_bump',
     {
-      subjectKind: kind,
-      subjectId,
-      previousEpoch: current,
-      newEpoch: next,
-      reason: opts.reason,
+      subjectKind: record.subjectKind,
+      subjectId: record.subjectId,
+      previousEpoch: record.previousEpoch,
+      newEpoch: record.newEpoch,
+      reason: record.reason,
     },
-    subjectId,
+    record.subjectId,
   )
+}
 
+/**
+ * Bump a subject's epoch by one, persist it, sign the bump record, and emit to
+ * both sinks. This is the primary revocation-propagation action: after a bump,
+ * every token minted at the prior epoch is stale at the sink.
+ *
+ * Monotonic: the stored value only ever increases. The read-then-write runs in
+ * its own IMMEDIATE transaction, and the event is emitted only after it commits.
+ * A caller that bumps as one step of a larger transaction uses
+ * bumpEpochInTransaction instead, so the event never reports a bump that rolled back.
+ */
+export function bumpEpoch(
+  tenantId: string,
+  kind: EpochSubjectKind,
+  subjectId: string,
+  opts: { reason: string; bumpedBy: string },
+): EpochBumpRecord {
+  const record = getDB().transaction(() => writeBump(tenantId, kind, subjectId, opts)).immediate()
+  publishBump(record)
   return record
+}
+
+/**
+ * Bump an epoch as one step of the caller's open transaction. The bump commits or rolls back with
+ * that transaction. The caller calls publish() only after its transaction has committed.
+ */
+export function bumpEpochInTransaction(
+  tenantId: string,
+  kind: EpochSubjectKind,
+  subjectId: string,
+  opts: { reason: string; bumpedBy: string },
+): { record: EpochBumpRecord; publish: () => void } {
+  if (!getDB().inTransaction) throw new Error('bumpEpochInTransaction must run inside the caller\'s transaction')
+  const record = writeBump(tenantId, kind, subjectId, opts)
+  return { record, publish: () => publishBump(record) }
 }
 
 /**

@@ -58,6 +58,7 @@ export interface WalletTransaction {
 
 import { rawToXno } from './nano.js'
 import { getDB } from '../db/schema.js'
+import { placeWalletHold, releaseWalletHolds, settleWalletStatus, activeWalletHolds } from './wallet-holds.js'
 import { NanoLocalWallet, NanoSendNotBroadcastError, getLocalWallet, deriveAddress, getMasterSeed } from './wallet-crypto.js'
 import { checkBoundAuthorityChain } from '../gateway/enforce.js'
 import { boundChainSpendRows, chainSpendHold } from '../gateway/chain-spend.js'
@@ -177,11 +178,13 @@ export class AgentWalletService {
          balance_raw, total_received_raw, total_sent_raw)
         VALUES (?, ?, ?, ?, ?, 'active', '0', '0', '0')`)
         .run(id, tenantId, agentId, nanoAddress, walletIndex)
+      // A hold placed before the wallet existed (an operator freeze, a revocation) applies to it.
+      const status = settleWalletStatus(db, tenantId, agentId) as 'active' | 'frozen'
 
       return {
         id, tenant_id: tenantId, agent_id: agentId,
         nano_address: nanoAddress, wallet_index: walletIndex,
-        status: 'active' as const, balance_raw: '0',
+        status, balance_raw: '0',
         total_received_raw: '0', total_sent_raw: '0',
         created_at: new Date().toISOString(),
       } as AgentWallet
@@ -551,8 +554,8 @@ export class AgentWalletService {
    */
   freezeWallet(tenantId: string, agentId: string): void {
     const db = getDB()
-    db.prepare(`UPDATE agent_wallets SET status = 'frozen' WHERE tenant_id = ? AND agent_id = ?`)
-      .run(tenantId, agentId)
+    // An operator hold, separate from any other hold on the wallet (wallet-holds.ts).
+    db.transaction(() => placeWalletHold(db, { tenantId, agentId, kind: 'operator' })).immediate()
     db.prepare(`INSERT INTO alerts (id, tenant_id, alert_type, severity, message)
       VALUES (?, ?, ?, ?, ?)`)
       .run(randomUUID(), tenantId, 'wallet_frozen', 'critical',
@@ -568,13 +571,22 @@ export class AgentWalletService {
       .run(tenantId, agentId)
   }
 
-  /** Unfreeze a wallet — reactivate from frozen state only */
-  unfreezeWallet(tenantId: string, agentId: string): boolean {
+  /**
+   * Lift the operator's hold on a wallet (and a legacy hold from before holds were recorded). Any
+   * other hold stays: a panic freeze hold, a revocation hold. The wallet becomes active only when no
+   * hold remains and its agent can hold an active wallet.
+   */
+  unfreezeWallet(tenantId: string, agentId: string): { result: 'unfrozen' | 'not_frozen' | 'still_held' | 'agent_not_eligible'; holds: string[] } {
     const db = getDB()
-    const result = db.prepare(
-      `UPDATE agent_wallets SET status = 'active' WHERE tenant_id = ? AND agent_id = ? AND status = 'frozen'`
-    ).run(tenantId, agentId)
-    return result.changes > 0
+    return db.transaction(() => {
+      const wallet = db.prepare(`SELECT status FROM agent_wallets WHERE tenant_id = ? AND agent_id = ?`).get(tenantId, agentId) as { status: string } | undefined
+      if (!wallet || wallet.status !== 'frozen') return { result: 'not_frozen' as const, holds: [] }
+      releaseWalletHolds(db, { tenantId, agentId, kinds: ['operator', 'legacy'] })
+      const status = settleWalletStatus(db, tenantId, agentId)
+      const holds = activeWalletHolds(db, tenantId, agentId).map(h => h.kind)
+      if (status === 'active') return { result: 'unfrozen' as const, holds }
+      return holds.length > 0 ? { result: 'still_held' as const, holds } : { result: 'agent_not_eligible' as const, holds }
+    }).immediate()
   }
 
   /** Get wallet info */

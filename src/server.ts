@@ -44,6 +44,7 @@
 
 import express from 'express'
 import { mkdirSync, existsSync } from 'node:fs'
+import { GATEWAY_VERSION } from './version.js'
 import { dirname, join } from 'node:path'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 
@@ -63,9 +64,11 @@ import { attestationSpendConstraints, buildAgentTrustProfile, publicizeProfile, 
 import { authMiddleware, requireAdmin, createTenant } from './auth/api-keys.js'
 import { createAuthRouter } from './auth/auth-router.js'
 import { gatewayRouter } from './gateway/enforce.js'
+import { createKeyRotationRouter } from './gateway/key-rotation.js'
 import { initLineageTables } from './gateway/lineage.js'
 import { initGatewayIdentity, getGatewayIdentity, getJwks } from './gateway/identity.js'
 import { paymentRouter } from './payment-rails/routes.js'
+import { resolvePublicAgent, resolveAgentByNanoWallet, registrationFingerprint, AMBIGUOUS_PUBLIC_ID } from './gateway/public-agent.js'
 import { walletRouter } from './payment-rails/wallet-routes.js'
 import { assertNanoSeedProvisioned, DEFAULT_REP } from './payment-rails/wallet-crypto.js'
 import { computeDelegationChainHash } from './gateway/delegation-chain-hash.js'
@@ -175,7 +178,7 @@ app.get('/index.html', (_req, res) => res.redirect(301, `${APP_ORIGIN}/portal.ht
 
 // Health check (no auth)
 app.get('/healthz', (_req, res) => {
-  res.json({ status: 'ok', service: 'aeoess-gateway', version: '0.5.0' })
+  res.json({ status: 'ok', service: 'aeoess-gateway', version: GATEWAY_VERSION })
 })
 
 // Day 268: the Nano lifecycle's own readiness. 503 until the first recovery pass finishes, and
@@ -188,7 +191,7 @@ app.get('/healthz/nano-lifecycle', (_req, res) => {
 })
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', version: '0.5.0', uptime_seconds: Math.floor(process.uptime()), timestamp: new Date().toISOString() })
+  res.json({ status: 'ok', version: GATEWAY_VERSION, uptime_seconds: Math.floor(process.uptime()), timestamp: new Date().toISOString() })
 })
 
 app.get('/api/v1/status', (_req, res) => {
@@ -196,7 +199,7 @@ app.get('/api/v1/status', (_req, res) => {
   try { getDB().prepare('SELECT 1').get(); dbWritable = true } catch {}
   res.json({
     gateway: 'operational',
-    version: '0.5.0',
+    version: GATEWAY_VERSION,
     uptime_seconds: Math.floor(process.uptime()),
     database: dbWritable ? 'connected' : 'error',
     timestamp: new Date().toISOString(),
@@ -973,7 +976,13 @@ const publicTrustLimiter = new RateLimiterMemory({
   keyPrefix: 'public_trust',
 })
 
-const trustProfileCache = new Map<string, { data: any; expires: number }>()
+// Keyed by the agent's registration (agents.id), never by agent_id alone. An entry is served only
+// while the registration still has the fingerprint the profile was built from (public-agent.ts).
+const trustProfileCache = new Map<string, { data: any; expires: number; fingerprint: string; agentId: string }>()
+const cachedProfileFor = (agent: any) => {
+  const entry = agent ? trustProfileCache.get(agent.id) : undefined
+  return entry && entry.expires > Date.now() && entry.fingerprint === registrationFingerprint(agent) ? entry.data : null
+}
 const TRUST_CACHE_TTL = 5 * 60 * 1000 // 5 min
 
 /**
@@ -1065,6 +1074,19 @@ function attachTrustProfileJws(res: express.Response, profile: Record<string, un
   }
 }
 
+// Shared cache rules for the public trust routes. A profile may be kept by a shared cache for at
+// most 60 seconds and never served stale (must-revalidate, RFC 9111 section 5.2.2.2), so it cannot
+// outlive a revocation or a registration change by more than that. Anything signed for a short
+// expiry, and every refusal, is not stored at all.
+function sharedCacheProfile(res: any) {
+  res.setHeader('Cache-Control', 'public, max-age=60, must-revalidate')
+  res.setHeader('CDN-Cache-Control', 'public, max-age=60, must-revalidate')
+}
+function sharedCacheNone(res: any) {
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('CDN-Cache-Control', 'no-store')
+}
+
 app.get('/api/v1/public/trust/:agentId', async (req, res) => {
   // Rate limit
   try {
@@ -1074,41 +1096,42 @@ app.get('/api/v1/public/trust/:agentId', async (req, res) => {
   }
 
   let { agentId } = req.params
+  const requestedId = agentId
 
   // Wallet resolution: ?wallet=nano_...&chain=nano
   const walletParam = req.query.wallet as string | undefined
   const chainParam = (req.query.chain as string) || 'nano'
 
-  if (walletParam) {
-    const wdb = getDB()
-    const walletRow = wdb.prepare(
-      `SELECT agent_id FROM agent_wallets WHERE nano_address = ? AND status = 'active' LIMIT 1`
-    ).get(walletParam) as any
-    if (!walletRow) {
-      return res.json({ found: false, wallet: walletParam, chain: chainParam, reason: 'no_agent_mapping' })
-    }
-    agentId = walletRow.agent_id
-  }
-
-  // CDN caching
-  res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300, stale-if-error=600')
-  res.setHeader('CDN-Cache-Control', 'public, max-age=60, stale-while-revalidate=300, stale-if-error=600')
-
-  const cached = trustProfileCache.get(agentId)
-  if (cached && cached.expires > Date.now() && !req.query.signal && !walletParam) {
-    attachTrustProfileJws(res, cached.data)
-    return res.json(cached.data)
-  }
+  // The cache rule is set before any answer, so every answer of this route carries one. A signed
+  // governance attestation is never stored by a shared cache. Refusals below replace it with no-store.
+  if (req.query.signal === 'governance_attestation') sharedCacheNone(res)
+  else sharedCacheProfile(res)
 
   const db = getDB()
+  let agent: any
+  if (walletParam) {
+    // The wallet keeps its own tenant, so the agent is looked up inside it (public-agent.ts).
+    agent = resolveAgentByNanoWallet(db, walletParam)
+    if (!agent) {
+      return res.json({ found: false, wallet: walletParam, chain: chainParam, reason: 'no_agent_mapping' })
+    }
+    agentId = agent.agent_id
+  } else {
+    // agent_id alone names one agent only when one tenant has it. Refuse an ambiguous id, before
+    // the cache, rather than pick one registration.
+    const resolution = resolvePublicAgent(db, agentId)
+    if (resolution.kind === 'ambiguous') {
+      sharedCacheNone(res)
+      return res.status(409).json({ ...AMBIGUOUS_PUBLIC_ID, agent_id: agentId })
+    }
+    agent = resolution.kind === 'found' ? resolution.agent : undefined
+  }
 
-  // Search across ALL tenants — warn on ambiguity
-  const allMatches = db.prepare(
-    `SELECT * FROM agents WHERE agent_id = ? AND status = 'active' ORDER BY created_at ASC`
-  ).all(agentId) as any[]
-  const agent = allMatches[0]
-  if (allMatches.length > 1) {
-    res.setHeader('X-APS-Warning', `Ambiguous: ${allMatches.length} tenants have agent "${agentId}". Showing oldest.`)
+  // The origin never serves a cached profile for another registration or state (cachedProfileFor).
+  const cached = cachedProfileFor(agent)
+  if (cached && !req.query.signal && !walletParam) {
+    attachTrustProfileJws(res, cached)
+    return res.json(cached)
   }
 
   // Path-form fall-through for SkyeProfile and similar wallet-first
@@ -1162,7 +1185,7 @@ app.get('/api/v1/public/trust/:agentId', async (req, res) => {
   if (process.env.RNWY_TRUST_ENABLED === 'true') {
     try {
       // RNWY uses numeric IDs — check if agent has rnwy_id in metadata
-      const rnwyMeta = db.prepare(`SELECT metadata FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenantId, agentId) as any
+      const rnwyMeta = db.prepare(`SELECT metadata FROM agents WHERE id = ?`).get(resolvedAgent.id) as any
       const meta = rnwyMeta?.metadata ? JSON.parse(rnwyMeta.metadata) : {}
       const rnwyId = meta?.rnwy_id
       if (rnwyId) {
@@ -1184,9 +1207,32 @@ app.get('/api/v1/public/trust/:agentId', async (req, res) => {
     } catch { /* RNWY unavailable — profile still works without it */ }
   }
 
+  // RNWY enrichment awaited above. Before caching, signing or answering, check that the registration
+  // is still the one the profile was built from: a revocation or key change during the await must
+  // not be cached, signed or returned.
+  // The public id is resolved again too: a second registration of the same agent_id makes it
+  // ambiguous, and a registration of an address-shaped id takes it from the wallet fall-through.
+  const current = db.prepare(`SELECT * FROM agents WHERE id = ?`).get(resolvedAgent.id) as any
+  let sameResolution: boolean
+  if (walletParam) {
+    sameResolution = resolveAgentByNanoWallet(db, walletParam)?.id === resolvedAgent.id
+  } else {
+    const again = resolvePublicAgent(db, requestedId)
+    if (matchedWalletEntryForFallthrough) {
+      const hit = again.kind === 'none' ? lookupByAddress(requestedId) : null
+      sameResolution = !!hit && hit.tenant_id === resolvedAgent.tenant_id && hit.agent_id === resolvedAgent.agent_id
+    } else {
+      sameResolution = again.kind === 'found' && again.agent.id === resolvedAgent.id
+    }
+  }
+  if (!current || current.status !== 'active' || registrationFingerprint(current) !== registrationFingerprint(resolvedAgent) || !sameResolution) {
+    sharedCacheNone(res)
+    return res.status(409).json({ found: false, agent_id: agentId, reason: 'registration_changed', error: 'The agent registration changed during the lookup. Retry.' })
+  }
+
   // Cache (strip internal _-prefixed fields before storing)
   const publicProfile = publicizeProfile(profile)
-  trustProfileCache.set(agentId, { data: publicProfile, expires: Date.now() + TRUST_CACHE_TTL })
+  trustProfileCache.set(resolvedAgent.id, { data: publicProfile, expires: Date.now() + TRUST_CACHE_TTL, fingerprint: registrationFingerprint(resolvedAgent), agentId })
 
   // Signal projection: ?signal=governance_attestation returns a signed
   // governance_attestation envelope per
@@ -1246,14 +1292,14 @@ app.get('/api/v1/public/trust/by-wallet/:address', async (req, res) => {
 
   // Strict 0x address validation. Refuse early before scanning.
   if (!/^0x[a-fA-F0-9]{40}$/.test(rawAddress)) {
+    sharedCacheNone(res)
     return res.status(400).json({
       error: 'Invalid address format',
       hint: 'Expected 0x followed by 40 hex characters',
     })
   }
 
-  res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300, stale-if-error=600')
-  res.setHeader('CDN-Cache-Control', 'public, max-age=60, stale-while-revalidate=300, stale-if-error=600')
+  sharedCacheProfile(res)
 
   const hit = lookupByAddress(rawAddress)
   if (!hit) {
@@ -1306,17 +1352,19 @@ app.get('/api/v1/public/trust/:agentId/attestation', async (req, res) => {
     return res.status(429).json({ error: 'Rate limit exceeded. 60 req/min.' })
   }
 
-  // CDN caching: attestations valid for 60s, serve stale during deploys
-  res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300, stale-if-error=600')
-  res.setHeader('CDN-Cache-Control', 'public, max-age=60, stale-while-revalidate=300, stale-if-error=600')
+  // A signed attestation is never stored by a shared cache: it carries its own expiry, and a cached
+  // copy could outlive a revocation.
+  sharedCacheNone(res)
 
   const { agentId } = req.params
-
-  // Reuse the trust profile logic — fetch from cache or compute
-  const cached = trustProfileCache.get(agentId)
+  // The attestation signs a cached profile, so it resolves the registration first and signs only a
+  // profile cached for that registration in its current state.
+  const resolution = resolvePublicAgent(getDB(), agentId)
+  if (resolution.kind === 'ambiguous') return res.status(409).json({ ...AMBIGUOUS_PUBLIC_ID, agent_id: agentId })
+  const cached = resolution.kind === 'found' ? cachedProfileFor(resolution.agent) : null
   let profile: any
-  if (cached && cached.expires > Date.now()) {
-    profile = cached.data
+  if (cached) {
+    profile = cached
   } else {
     // Profile not cached — consumer should query trust profile first
     return res.status(404).json({
@@ -1346,60 +1394,12 @@ app.get('/api/v1/public/trust/:agentId/attestation', async (req, res) => {
 
 // ═══════════════════════════════════════
 // Key Rotation Enforcement
-// POST /api/v1/key-rotation — register a rotation (authenticated)
+// POST /api/v1/key-rotation          — register a rotation (authenticated)
+// POST /api/v1/key-rotation/activate — activate a due planned rotation (authenticated)
+// Authorization rules and the signed message format: src/gateway/key-rotation.ts
 // ═══════════════════════════════════════
 
-app.post('/api/v1/key-rotation', authMiddleware, (req: any, res) => {
-  try {
-    const b = req.body || {}
-    const tenantId = req.tenant?.id
-    if (!tenantId) return res.status(401).json({ error: 'Authentication required' })
-
-    const required = ['agent_id', 'old_key', 'new_key', 'mode', 'activation_time', 'rotation_signature']
-    for (const f of required) {
-      if (!b[f]) return res.status(400).json({ error: `${f} required` })
-    }
-    if (b.mode !== 'planned' && b.mode !== 'emergency') {
-      return res.status(400).json({ error: 'mode must be planned or emergency' })
-    }
-
-    const db = getDB()
-    const announcedAt = new Date().toISOString()
-    const state = b.mode === 'emergency' ? 'activated' : 'announced'
-    const completedAt = b.mode === 'emergency' ? announcedAt : null
-
-    const info = db.prepare(`
-      INSERT INTO key_rotations (
-        tenant_id, agent_id, old_key, new_key, mode,
-        announced_at, activation_time, state, completed_at, rotation_signature
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      tenantId, b.agent_id, b.old_key, b.new_key, b.mode,
-      announcedAt, b.activation_time, state, completedAt, b.rotation_signature,
-    )
-
-    // For emergency mode: update agent's public_key in agents table
-    if (b.mode === 'emergency') {
-      db.prepare(
-        `UPDATE agents SET public_key = ? WHERE tenant_id = ? AND agent_id = ?`
-      ).run(b.new_key, tenantId, b.agent_id)
-    }
-
-    // Invalidate trust profile cache for this agent
-    trustProfileCache.delete(b.agent_id)
-
-    res.json({
-      ok: true,
-      rotation_id: info.lastInsertRowid,
-      state,
-      mode: b.mode,
-      announced_at: announcedAt,
-      activation_time: b.activation_time,
-    })
-  } catch (err: any) {
-    res.status(500).json({ error: 'Failed to register rotation' })
-  }
-})
+app.use(createKeyRotationRouter({ onKeyChange: (agentId) => { for (const [k, v] of trustProfileCache) if (v.agentId === agentId) trustProfileCache.delete(k) } }))
 
 // ═══════════════════════════════════════
 // MCP Stats Persistence
@@ -1778,7 +1778,7 @@ try {
 
 console.log(`
 ═══════════════════════════════════════
-  AEOESS Gateway v0.5.0 (Railway)
+  AEOESS Gateway v${GATEWAY_VERSION} (Railway)
   Port: ${PORT}
   Database: ${DB_PATH}
   Endpoints: 40 API routes + 2 public (.well-known)

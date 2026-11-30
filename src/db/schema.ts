@@ -5,6 +5,7 @@
  */
 
 import Database from 'better-sqlite3'
+import { backfillLegacyWalletHolds } from '../payment-rails/wallet-holds.js'
 import { runChainSpendUpgradeHold } from '../gateway/chain-spend.js'
 import { randomUUID } from 'node:crypto'
 
@@ -110,12 +111,82 @@ export function runIsRootOriginBackfill(
   throw new Error('is_root migration could not acquire the write lock after retries; another process may be stuck holding it')
 }
 
+/**
+ * The enforcement mode table. /evaluate reads it inside every admission decision and blocks when
+ * it cannot be read, so every database gets it here, not only the server's startup path.
+ * initModeConfigTable (simulation/mode-config.ts) runs the same statement.
+ */
+export const MODE_CONFIG_DDL = `
+  CREATE TABLE IF NOT EXISTS mode_config (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    workflow_id TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'observe',
+    updated_by TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(tenant_id, workflow_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_mode_config_tenant ON mode_config(tenant_id);
+`
+
+// One record per restriction on an agent's wallet (src/payment-rails/wallet-holds.ts). source_id is
+// the freeze id for a panic freeze hold and '' otherwise. At most one active hold per kind and source.
+export const WALLET_HOLDS_DDL = `
+  CREATE TABLE IF NOT EXISTS wallet_holds (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source_id TEXT NOT NULL DEFAULT '',
+    reason TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    released_at TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_holds_active ON wallet_holds(tenant_id, agent_id, kind, source_id) WHERE released_at IS NULL;
+  CREATE INDEX IF NOT EXISTS idx_wallet_holds_agent ON wallet_holds(tenant_id, agent_id, released_at);
+`
+
+// The effective admission decision of each /evaluate (src/gateway/admission-record.ts).
+export const ADMISSION_DECISIONS_DDL = `
+  CREATE TABLE IF NOT EXISTS admission_decisions (
+    evaluation_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    action_commitment TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    action_target TEXT NOT NULL,
+    scope_required TEXT NOT NULL,
+    raw_verdict TEXT NOT NULL,
+    workflow_id TEXT,
+    tenant_mode TEXT,
+    tenant_mode_source TEXT,
+    workflow_mode TEXT,
+    mode TEXT,
+    mode_source TEXT,
+    mode_error TEXT,
+    risk TEXT,
+    effect TEXT NOT NULL,
+    effective_verdict TEXT NOT NULL,
+    policy_reason TEXT NOT NULL,
+    mode_reason TEXT,
+    delegation_id TEXT,
+    debit_amount REAL NOT NULL DEFAULT 0,
+    debit_cents INTEGER NOT NULL DEFAULT 0,
+    decided_at TEXT NOT NULL,
+    record_digest TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_admission_decisions_tenant ON admission_decisions(tenant_id, agent_id, decided_at);
+`
+
 export function initDB(path: string = './gateway.db'): Database.Database {
   db = new Database(path)
   db.pragma('journal_mode = WAL')
   db.pragma('foreign_keys = ON')
   db.pragma('busy_timeout = 5000')
   createTables()
+  db.exec(MODE_CONFIG_DDL)
+  db.exec(ADMISSION_DECISIONS_DDL)
   return db
 }
 
@@ -868,6 +939,11 @@ function createTables() {
   // Add columns (idempotent via try/catch)
   try { db.exec(`ALTER TABLE evaluation_receipts ADD COLUMN seal_id TEXT`) } catch {}
 
+  // Wallet holds (src/payment-rails/wallet-holds.ts): one record per restriction on a wallet, so
+  // lifting one never lifts another. A wallet already frozen with no hold gets a legacy hold.
+  db.exec(WALLET_HOLDS_DDL)
+  backfillLegacyWalletHolds(db)
+
   // Add posture columns to agents table (idempotent via try/catch)
   try { db.exec(`ALTER TABLE agents ADD COLUMN restricted_scopes TEXT`) } catch {}
   try { db.exec(`ALTER TABLE agents ADD COLUMN posture_reason TEXT`) } catch {}
@@ -942,6 +1018,24 @@ function createTables() {
   // tenant_admin keys are written with a fixed expiry at issuance and
   // nothing extends it (src/auth/tenant-admin.ts).
   try { db.exec(`ALTER TABLE api_keys ADD COLUMN expires_at TEXT`) } catch {}
+
+  // Key rotation authorization record (src/gateway/key-rotation.ts). NULL on
+  // rows written before rotations were authorized: those were never checked.
+  // performed_by_key_class: 'runtime' | 'tenant_admin' of the calling key.
+  // signature_verified: 1 if rotation_signature verified under old_key.
+  // Rotation authorization binding (src/gateway/key-rotation.ts). key_generation on
+  // agents starts at 1 and goes up by one on every change of public_key. A rotation
+  // row records the generation its authorization was made under, the sha256 of the
+  // signed message (unique: one authorization, one rotation) and the signed
+  // submission deadline. NULL on rows written before this, which never activate.
+  // Rotation authorization depends on every one of these, so unlike the migrations
+  // above a failure here stops startup instead of being swallowed.
+  ensureRotationAuthorizationSchema(db)
+
+  // The key a stored receipt's signature was verified under, and that key's generation, recorded
+  // at ingestion from the verification itself. NULL on rows stored before this: unknown, never
+  // backfilled from the agent's current key. Checked, so a failure stops startup.
+  ensureReceiptVerificationSchema(db)
 
   // Security triage 2026-04-11 fix 1: tenant role column.
   // Decouples admin authorization from the `plan` billing concept.
@@ -1488,3 +1582,52 @@ export const PLAN_LIMITS = {
 } as const
 
 export type Plan = keyof typeof PLAN_LIMITS
+
+/** The verification context stored with each receipt, per signer for bilateral receipts. */
+export const RECEIPT_VERIFICATION_COLUMNS: ReadonlyArray<readonly [table: string, column: string, definition: string]> = [
+  ['receipts', 'verified_public_key', 'TEXT'],
+  ['receipts', 'verified_key_generation', 'INTEGER'],
+  ['bilateral_receipts', 'requesting_verified_public_key', 'TEXT'],
+  ['bilateral_receipts', 'requesting_verified_key_generation', 'INTEGER'],
+  ['bilateral_receipts', 'serving_verified_public_key', 'TEXT'],
+  ['bilateral_receipts', 'serving_verified_key_generation', 'INTEGER'],
+]
+
+export function ensureReceiptVerificationSchema(database: Database.Database): void {
+  const has = (table: string, column: string) =>
+    (database.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).some(c => c.name === column)
+  for (const [table, column, definition] of RECEIPT_VERIFICATION_COLUMNS) {
+    if (!has(table, column)) database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+  }
+  const missing = RECEIPT_VERIFICATION_COLUMNS.filter(([t, c]) => !has(t, c)).map(([t, c]) => `${t}.${c}`)
+  if (missing.length > 0) throw new Error(`receipt verification schema incomplete: ${missing.join(', ')}`)
+}
+
+/** The columns rotation authorization needs, with the definition used to add each one. */
+export const ROTATION_AUTHORIZATION_COLUMNS: ReadonlyArray<readonly [table: string, column: string, definition: string]> = [
+  ['agents', 'key_generation', 'INTEGER NOT NULL DEFAULT 1'],
+  ['key_rotations', 'performed_by_key_class', 'TEXT'],
+  ['key_rotations', 'performed_by_key_id', 'TEXT'],
+  ['key_rotations', 'signature_verified', 'INTEGER'],
+  ['key_rotations', 'key_generation', 'INTEGER'],
+  ['key_rotations', 'authorization_id', 'TEXT'],
+  ['key_rotations', 'authorization_expires_at', 'TEXT'],
+]
+
+/**
+ * Add whichever rotation authorization columns are missing, create the unique index,
+ * then check that every column and the index exist. Throws (and so stops startup)
+ * if any change fails or anything is still missing afterwards.
+ */
+export function ensureRotationAuthorizationSchema(database: Database.Database): void {
+  const has = (table: string, column: string) =>
+    (database.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).some(c => c.name === column)
+  for (const [table, column, definition] of ROTATION_AUTHORIZATION_COLUMNS) {
+    if (!has(table, column)) database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+  }
+  database.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_rotations_authorization ON key_rotations(authorization_id) WHERE authorization_id IS NOT NULL`)
+  const missing = ROTATION_AUTHORIZATION_COLUMNS.filter(([t, c]) => !has(t, c)).map(([t, c]) => `${t}.${c}`)
+  const index = database.prepare(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_rotations_authorization'`).get() as { sql: string } | undefined
+  if (!index || !/UNIQUE/i.test(index.sql)) missing.push('index idx_rotations_authorization (unique)')
+  if (missing.length > 0) throw new Error(`rotation authorization schema incomplete: ${missing.join(', ')}`)
+}

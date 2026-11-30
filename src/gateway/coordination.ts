@@ -84,6 +84,17 @@ function atomicTransition(
   }).immediate()
 }
 
+// Taking on or starting work exercises the agent's current authority, so the agent must be active
+// when the transition commits. Called from inside atomicTransition's IMMEDIATE transaction. The
+// agent_id compared here is the identifier the caller submitted: this checks the stored assignee's
+// posture, it does not authenticate the caller as that agent.
+function activeAgentProblem(tenantId: string, agentId: string): string | null {
+  const row = getDB().prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenantId, agentId) as any
+  if (!row) return `Agent "${agentId}" not found`
+  if (row.status !== 'active') return `Agent "${agentId}" is ${row.status}`
+  return null
+}
+
 // ═══════════════════════════════════════
 // POST /tasks — Create task
 // ═══════════════════════════════════════
@@ -168,8 +179,9 @@ coordinationRouter.put('/tasks/:taskId/assign', (req: any, res) => {
   const db = getDB()
   const agent = db.prepare(`SELECT agent_id, status FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenant.id, agent_id) as any
   if (!agent) return res.status(404).json({ error: `Agent "${agent_id}" not found` })
-  if (agent.status !== 'active') return res.status(409).json({ error: `Agent "${agent_id}" is ${agent.status}` })
-  const { task, error } = atomicTransition(tenant.id, req.params.taskId, 'assigned', () => null, { assigned_to: agent_id, ...(scope ? { scope } : {}) })
+  // The agent's status is decided inside the transition (activeAgentProblem), on the row as it
+  // stands when the assignment commits.
+  const { task, error } = atomicTransition(tenant.id, req.params.taskId, 'assigned', () => activeAgentProblem(tenant.id, agent_id), { assigned_to: agent_id, ...(scope ? { scope } : {}) })
   if (error) return res.status(task ? 409 : 404).json({ error })
   recordEvent(tenant.id, req.params.taskId, 'assigned', agent_id, { scope })
   try { getEventBus().emit(tenant.id, { type: 'task_assigned', agentId: agent_id, data: { task_id: req.params.taskId } }) } catch {}
@@ -181,13 +193,19 @@ coordinationRouter.put('/tasks/:taskId/accept', (req: any, res) => {
   const { agent_id } = req.body
   if (!agent_id) return res.status(400).json({ error: 'Required: agent_id' })
   const { task, error } = atomicTransition(tenant.id, req.params.taskId, 'in_progress',
-    (t) => t.assigned_to !== agent_id ? 'Only the assigned agent can accept' : null, {})
+    (t) => t.assigned_to !== agent_id ? 'Only the assigned agent can accept' : activeAgentProblem(tenant.id, agent_id), {})
   if (error) return res.status(task ? 409 : 404).json({ error })
   recordEvent(tenant.id, req.params.taskId, 'accepted', agent_id)
   try { getEventBus().emit(tenant.id, { type: 'task_accepted', agentId: agent_id, data: { task_id: req.params.taskId } }) } catch {}
   res.json(task)
 })
 
+// Evidence, review and delivery record work the assignee already accepted, and they do not check
+// the assignee's current posture: revoking authority for new work must not erase the account of
+// earlier work, so they stay open after a suspension, freeze or revocation. This means a completed
+// task is not evidence that its work was authorized when it was performed, and the gateway cannot
+// tell from posture whether evidence arriving after a revocation describes work done before it. A
+// new external effect triggered by delivery needs its own admission decision.
 coordinationRouter.put('/tasks/:taskId/evidence', (req: any, res) => {
   const tenant: Tenant = req.tenant
   const { agent_id, evidence } = req.body
@@ -220,7 +238,8 @@ coordinationRouter.put('/tasks/:taskId/deliver', (req: any, res) => {
   if (!agent_id || !deliverable) return res.status(400).json({ error: 'Required: agent_id, deliverable' })
   const deliverableStr = typeof deliverable === 'string' ? deliverable : JSON.stringify(deliverable)
   const { task, error } = atomicTransition(tenant.id, req.params.taskId, 'completed',
-    (t) => t.status !== 'approved' ? `Cannot deliver: task is "${t.status}", must be "approved"` : null,
+    (t) => t.status !== 'approved' ? `Cannot deliver: task is "${t.status}", must be "approved"`
+      : t.assigned_to !== agent_id ? 'Only the assigned agent can deliver' : null,
     { deliverable: deliverableStr, completed_at: new Date().toISOString() })
   if (error) return res.status(task ? 409 : 404).json({ error })
   recordEvent(tenant.id, req.params.taskId, 'completed', agent_id, { deliverable_length: deliverableStr.length })

@@ -13,6 +13,7 @@
 
 import { createHash } from 'node:crypto'
 import { canonicalizeJCS, verify as edVerify } from 'agent-passport-system'
+import { isAdmissibleKeyMaterialHex } from '../ed25519-admissibility.js'
 
 export const RAPV0_TAG = {
   actor: 'APS-RAPV0-ACTOR',
@@ -87,6 +88,8 @@ function sigOk(payload: string, sig: string | undefined, pub: string | undefined
   // failing on the HEAD verifier. Reject anything but exactly 64-hex pubkey / 128-hex sig up front
   // so the gateway matcher cannot diverge from the public verifier on malformed key material.
   if (pub.length !== 64 || sig.length !== 128) return false
+  // GHSA-72cm-hhw9-f66f: refuse a small-order key or R before the pinned SDK verify.
+  if (!isAdmissibleKeyMaterialHex(pub, sig)) return false
   try { return edVerify(payload, sig, pub) } catch { return false }
 }
 function signedPayload(tag: string, sub: Record<string, unknown>, sigField: string): string {

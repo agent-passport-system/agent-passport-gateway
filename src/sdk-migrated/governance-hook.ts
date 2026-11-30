@@ -12,6 +12,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { sign, verify, canonicalize } from 'agent-passport-system'
+import { isAdmissibleKeyMaterialHex } from '../gateway/ed25519-admissibility.js'
 
 // ═══════════════════════════════════════
 // Types
@@ -205,6 +206,8 @@ export class GovernanceHook {
   /** Verify a receipt signature */
   verifyReceipt(receipt: GovernanceReceipt): boolean {
     const { signature, ...payload } = receipt
+    // GHSA-72cm-hhw9-f66f: refuse a small-order key or R before the pinned SDK verify.
+    if (!isAdmissibleKeyMaterialHex(this.config.agentPublicKey, signature)) return false
     return verify(canonicalize(payload), signature, this.config.agentPublicKey)
   }
 

@@ -123,6 +123,7 @@ describe('tenant_admin scope - allowlisted management routes', () => {
     assert.equal(tenantAdminRouteAllowed('GET', '/api/v1/account?x=1'), true)
     assert.equal(tenantAdminRouteAllowed('GET', '/api/v1/approvers/'), true)
     assert.equal(tenantAdminRouteAllowed('POST', '/api/v1/approvers/a-1/revoke'), true)
+    assert.equal(tenantAdminRouteAllowed('POST', '/api/v1/key-rotation'), true)
     for (const [m, p] of [
       ['POST', '/api/v1/account'],
       ['HEAD', '/api/v1/account'],
@@ -135,6 +136,8 @@ describe('tenant_admin scope - allowlisted management routes', () => {
       ['GET', '/api/v1/approvals/x/receipt'],
       ['GET', '/api/v1/admin/tenants'],
       ['GET', '/api/v1/accounts'],
+      ['POST', '/api/v1/key-rotation/activate'],
+      ['GET', '/api/v1/key-rotation'],
     ]) {
       assert.equal(tenantAdminRouteAllowed(m, p), false, `${m} ${p}`)
     }
@@ -206,7 +209,7 @@ describe('tenant_admin scope - refused everywhere else', () => {
     for (const [method, path, body] of [
       ['GET', '/api/v1/guards', undefined],
       ['POST', '/api/v1/guards/dry-run', { action: 'x' }],
-      ['GET', '/api/v1/modes', undefined],
+      ['POST', '/api/v1/simulate', {}],
       ['GET', '/api/v1/Approvals', undefined],
       ['GET', '/api/v1/not-a-route', undefined],
     ] as Array<[string, string, unknown]>) {

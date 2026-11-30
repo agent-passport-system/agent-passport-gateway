@@ -35,6 +35,7 @@
 
 import { getDB } from '../../db/schema.js'
 import { initApprovalTables } from './store.js'
+import { isAdmissiblePublicKeyHex } from '../ed25519-admissibility.js'
 
 export interface ApproverRecord {
   tenant_id: string
@@ -107,6 +108,9 @@ export function registerApprover(opts: {
   initApprovalTables()
   const pub = String(opts.publicKey || '').toLowerCase()
   if (!HEX64.test(pub)) throw new Error('publicKey must be a 32-byte Ed25519 key as 64 hex chars')
+  // GHSA-72cm-hhw9-f66f: a small-order key would let anyone holding any tenant API key produce a
+  // signature that verifies over every request commitment under the pinned SDK.
+  if (!isAdmissiblePublicKeyHex(pub)) throw new Error('publicKey is not an admissible Ed25519 key (small-order or non-canonical point)')
   if (!opts.approverId) throw new Error('approverId required')
   if (!opts.principalId) throw new Error('principalId required')
   if (!opts.registeredBy) throw new Error('registeredBy required')

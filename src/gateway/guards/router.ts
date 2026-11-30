@@ -20,7 +20,7 @@ import {
   DEFAULT_HIGH_RISK_SCOPES,
   type GuardContext,
 } from './index.js'
-import { scopeCoveredByLivePlaybook } from '../playbooks/index.js'
+import { playbookWaivesHighRiskGuard } from '../playbooks/guard-waiver.js'
 
 export const guardsRouter = Router()
 
@@ -41,7 +41,7 @@ guardsRouter.post('/guards/dry-run', (req: any, res) => {
   const isHighRisk = isScopeHighRisk(scope_required, DEFAULT_HIGH_RISK_SCOPES)
   let covered = false
   if (isHighRisk) {
-    try { covered = scopeCoveredByLivePlaybook(tenant.id, scope_required) } catch { covered = false }
+    try { covered = playbookWaivesHighRiskGuard({ tenantId: tenant.id, agentId: '', scope: scope_required }).waived } catch { covered = false }
   }
   const ctx: GuardContext = {
     agentStatus: typeof agent_status === 'string' ? agent_status : 'active',

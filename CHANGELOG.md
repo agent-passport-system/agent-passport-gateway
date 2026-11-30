@@ -24,6 +24,76 @@ Known limits, stated on purpose:
 
 **Upgrading.** Startup creates `wallet_ops`, `wallet_op_reservations`, `wallet_op_attempts` and `wallet_frontiers`, although the lifecycle is off. The refusal text for a send while `NANO_WALLET_SEND_ENABLED` is unset no longer says budgets are in USD. A new dependency, `@noble/hashes`, is pinned at 1.8.0.
 
+## 0.5.3 (2026-11-29)
+
+This release is 0.5.2 with the fixes below. It does not include the Nano payment lifecycle work listed under Unreleased on the main branch. Nano publishing stays disabled.
+
+**Upgrading.**
+
+- Startup runs checked migrations for the new columns and tables, and stops if one cannot complete.
+- A runtime key gets 403 `tenant_admin_required` on `PUT /api/v1/modes`, and a workflow configured looser than its tenant no longer loosens anything.
+- Planned rotations created before the upgrade never activate. Create them again with a `rotation_signature`, then call the activate route.
+- For code that calls the freeze and thaw functions directly, thaw proposals made before the upgrade are not bound to a freeze and are refused. Propose them again.
+- A wallet that was frozen before the upgrade gets a legacy hold, which an operator lifts with the wallet unfreeze route. Lifting it does not lift any other active hold, and the wallet stays frozen while one remains.
+- An agent whose entity endpoint is unavailable or misconfigured is denied until the endpoint answers correctly.
+- Requests whose scope is on the default high-risk list, `commerce:send` included, are refused pre-flight whatever playbooks exist.
+- Public trust lookups can now answer 409 (`ambiguous_agent_id`, `registration_changed`), and shared caches no longer serve profiles stale.
+- A `validAt` outside the gateway's RFC 3339 profile, or more than five minutes ahead, counts as no evidence.
+- A `workflow_id` that is not a string is refused with 400.
+
+**Security: any runtime key could rotate any agent's key (GHSA-4p2j-hph3-vwrq).** `POST /api/v1/key-rotation` accepted any runtime key of the tenant, did not verify `rotation_signature` and did not compare `old_key` with the agent's current key. An emergency rotation wrote the new key at once, and a planned rotation was activated while a trust profile was built, including on the unauthenticated public trust routes.
+
+- Both modes require `old_key` to equal the agent's current key, and the key write is a compare-and-set on it. The new key must be an admissible Ed25519 key in 64 hex characters.
+- A planned rotation needs a `rotation_signature` under `old_key` over a message that binds the tenant, the agent, both keys, the key generation, the activation time and a submission deadline at most 7 days ahead. Each authorization is usable once.
+- An emergency rotation needs a `tenant_admin` key.
+- Activation moved to the authenticated `POST /api/v1/key-rotation/activate`, which checks the keys, the generation and the stored authorization again under the write lock. Rotation rows written before this release never activate. The public trust routes no longer write.
+
+**Security: a runtime key could change the enforcement mode (GHSA-927v-pr99-f6w3).** `PUT /api/v1/modes` accepted any runtime key, so the runtime the gateway governs could switch its own tenant from `enforce` to `observe`. Every mode change, for the tenant or a workflow and in either direction, now needs a `tenant_admin` key. Runtime keys still read the mode.
+
+- The tenant mode, configured or default, is a floor. A workflow mode named by `workflow_id` on `/evaluate` applies only when its decision is stricter, so a workflow can hold an action the tenant passes but never pass one the tenant holds. Responses add `mode_source` (`tenant`, `default` or `workflow`).
+- `GET /api/v1/modes` reports the tenant floor as `active_mode`, and it and the migration metric report a mode configuration that cannot be read as unavailable, with the `mode_error` that makes admission block.
+
+**Security: signatures under small-order Ed25519 key material were accepted (GHSA-4jv7-p7xm-cp8m, see GHSA-72cm-hhw9-f66f).** The pinned agent-passport-system 3.3.1 verifier, and Node's verifier where the gateway calls it directly, accept certain small-order public keys and signatures independently of the message being verified. An admissibility check now runs when a key is registered (agents, key rotations, approvers), and before the gateway accepts the result of a signature check on receipts, bilateral receipts, approval sign and decide, audit bundles, sink verification, regulated-action dispositions, the governance hook, intent cards and the DID cache. Keys stored earlier are checked again at verify time. The delegation contract helpers, which no route calls, refuse the same material. Agent registration still accepts some placeholder keys that are not hex, which never verify a signature. Moving to a supported SDK line is separate work.
+
+**Security: the governance automations' root signing key could be derived.** It was the sha256 of a fixed label and the gateway's public key. It is now 32 random bytes per process.
+
+**Security: BMO creation, task assignment and acceptance, playbook registration and fire, and the posture route apply the agent's current authority (GHSA-cmw4-67fg-w9j7, and GHSA-5g77-rf3w-67rg for the posture route).** Their checks now run inside the transaction that acts, not before it.
+
+- BMO creation checks that the issuer exists, its posture on both operation scopes (`bmo:write`, `data:retention`), its newest active delegation, its retention grant and its bound chain.
+- Task assignment and acceptance require an active assignee, checked inside the transition. Delivery is bound to the stored assignee.
+- A playbook names a real delegation of the tenant. Registration and every fire check that delegation, its bound chain, its grant of each response scope under the SDK scope matcher, the subject's place on its bound path and the acting agent's posture. A fire reads the clock inside its transaction and checks every stored response scope again. Unreadable playbooks are skipped and an unreadable expiry is not live.
+- No registered playbook waives the high-risk pre-flight guard, because the registry cannot show customer approval of a waiver.
+- The posture route refuses any change to a revoked agent, and to a frozen one, which is restored through the thaw procedure.
+
+**Security: freeze, thaw and wallet holds.** Freeze and thaw are library functions that no HTTP route exposes in this release. A panic freeze writes the epoch bump, the agent status, the wallet hold and the signed freeze record in one transaction, and publishes its events after the commit. A thaw proposal is bound to the agent's newest active freeze when it is made, is decided inside the transaction that writes, restores only a frozen agent, lifts only the freeze it is bound to and the earlier ones it supersedes, and refuses while a newer freeze is active. Finalizing a completed thaw again changes nothing. A destroy completes only for an agent that is revoked when it commits. Freezes are ordered by the epoch each one set.
+
+- Each wallet restriction is a separate hold, whether it comes from a panic freeze, an operator freeze, a revocation or the state before this release (a legacy hold). Each is lifted only by its own path, and a revocation hold is never lifted. A wallet is active only when no hold remains and its agent is neither revoked nor frozen. A wallet provisioned for an agent that already has a hold is created frozen.
+- `/revoke`, identity provider revocation, a `zero_authority` freeze and a destroy place a revocation hold.
+- A thaw approval is a record signed by the gateway that names the signer, not the administrator's own signature.
+
+**Security: the enforcement mode is decided before the debit.** A permit that the mode blocked was still charged to the delegation budget, and its spend alert email was still sent. The mode is now resolved inside the admission transaction, before the evaluation record and the debit, so a blocked permit debits nothing and sends no alert. A missing mode configuration still means the default mode (`observe`). A configuration that cannot be read, or that names an unsupported mode, blocks the request with `mode_error`.
+
+**Security: an entity status that cannot be established denies.** An agent bound to an entity was allowed through when the entity endpoint was unavailable. The request is now a mandatory denial, `entity_status_unknown`, when the binding is incomplete, the stored endpoint fails the URL guard, the lookup times out, errors or is redirected, the answer is not 2xx, or it carries no string status or a malformed ceiling. `entity_check` names the case. The denial debits nothing, is recorded, and holds in every enforcement mode. A failure recording it is a 500, not a pass. The tenant's runtime key configures the endpoint, so this does not make it a trusted authority.
+
+**Security: public trust answers are bound to one registration.** The profile cache was keyed by `agent_id` alone, so a profile could outlive a revocation or be served for another tenant's registration of the same id.
+
+- The origin cache is keyed by the registration, and an entry is served only while the registration has the tenant, `agent_id`, status, public key and key generation the profile was built from. Both the profile and attestation routes resolve the registration before reading the cache.
+- An `agent_id` that more than one registration of any status has is answered 409 `ambiguous_agent_id`. A lookup by Nano wallet looks the agent up inside the wallet's own tenant.
+- When the registration changes while the route waits on the optional RNWY enrichment (revoked, rekeyed, or the public id now resolving elsewhere), the answer is 409 `registration_changed`, and a retry is safe.
+- Shared caches may reuse a profile, on the agent and by-wallet routes, for at most 60 seconds and must revalidate it after that (`public, max-age=60, must-revalidate`). The dedicated attestation responses, governance attestation projections (`?signal=governance_attestation`) and the 409 and 400 refusals are `no-store`.
+
+A trust profile is not an admission token. Neither guarantee above shows that every field of a profile reflects current authority, because the origin keeps a profile up to five minutes while its registration is unchanged. Admission is decided by `/evaluate`.
+
+**Security: `validAt` must follow the gateway's documented RFC 3339 profile.** The freshness gate accepted anything `Date.parse` could read, including times with no offset and impossible dates moved to another day. It now accepts only that profile, which needs a four-digit year, a real proleptic Gregorian date, uppercase T, and Z or an offset. The profile excludes leap seconds and keeps millisecond precision, so a longer fraction is truncated to milliseconds. A `validAt` more than five minutes ahead is refused. The SDK computes freshness from the same instant the gateway validated. A refused descriptor counts as no evidence. The descriptor is supplied by the caller and is not signed, so the gate stops an honest caller with stale evidence, not one that misstates when its evidence was produced.
+
+**Admission decision records.** `/evaluate` now records the effective decision as `admission_decisions`, written in the transaction that decides the debit, beside the evaluation receipt, which keeps its meaning as the raw policy verdict. A row exists for every recorded policy evaluation, including mandatory denials. It binds the evaluation, the acting agent, a commitment to the action, the raw verdict, the deciding mode and its source, the workflow the request named with the tenant floor mode and the workflow's mode, the effect, the effective verdict, the reasons, the delegation, the amount debited and the decision time. Responses carry `admission_digest`, and `GET /api/v1/admission-decisions/:evaluationId` returns a tenant's row with a check that its digest still matches. The digest detects a row whose recorded fields no longer match their digest, but it does not authenticate the record, and the action commitment does not bind every parameter of an action executed elsewhere.
+
+**Receipt verification context.** Receipts and bilateral receipts store the key each signature was verified under and its key generation, per signer, only for a signature that verified. Rows from before this release stay empty, meaning unknown. This records what was checked at ingestion, not that the key's registration was authorized. The public resolver `/.well-known/receipts/:receiptId` does not return these columns yet.
+
+**Task completion after a revocation.** Task evidence, review and delivery stay open after the assignee is suspended, frozen or revoked, so work accepted earlier can still be accounted for. A completed task is therefore not evidence that its work was authorized when it was performed. A new external effect triggered by delivery needs its own admission decision.
+
+**Version reporting.** `/healthz`, `/health`, `/api/v1/status` and the startup line report the version in `package.json`. They said 0.5.0 before.
+
 ## 0.5.2 (2026-11-29)
 
 **Security: a restricted scope list in an unsupported shape was accepted without reliably enforcing the restriction (GHSA-hqhm-wjfq-f87f).** `POST /api/v1/agents/:agentId/posture` with `status: restricted` accepted any truthy `restricted_scopes` value, stored it and answered 200. `/evaluate` applied the restriction reliably only when the stored value was an array of strings. For other shapes, such as a string or an object, whether a requested scope was restricted depended on the value, and in many cases nothing was restricted while the posture call had reported success.

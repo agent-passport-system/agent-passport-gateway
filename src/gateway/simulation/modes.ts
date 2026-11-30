@@ -105,6 +105,18 @@ export interface ModeDecision {
  *                  strictly >= enforce for violations). The distinct emergency
  *                  behaviour is the permit-side fail-closed above.
  */
+const EFFECT_STRICTNESS: Record<ModeEffect, number> = { permit: 0, warn: 1, approval_required: 2, block: 3 }
+
+/**
+ * The stricter of the tenant's decision and a workflow's decision. The tenant decision is a floor:
+ * a workflow decision replaces it only when its effect is strictly stricter, so a workflow can hold
+ * an action the tenant would let through but never let through an action the tenant holds.
+ */
+export function stricterDecision(tenant: ModeDecision, workflow: ModeDecision | null): ModeDecision {
+  if (!workflow) return tenant
+  return EFFECT_STRICTNESS[workflow.effect] > EFFECT_STRICTNESS[tenant.effect] ? workflow : tenant
+}
+
 export function applyMode(input: ModeDecisionInput): ModeDecision {
   const { rawVerdict, risk, mode } = input
 

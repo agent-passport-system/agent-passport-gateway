@@ -29,6 +29,7 @@ import { recordBoundWallets } from './wallet-reverse-index.js'
 import { validateExternalUrl } from './url-safety.js'
 import { sendEmail, spendAlertEmail } from '../notifications/email.js'
 import { runFreshnessGate, type FreshnessGateResult } from './freshness/gate.js'
+import { isAdmissibleKeyMaterialHex, refusesRegisteredKey, INADMISSIBLE_KEY_ERROR } from './ed25519-admissibility.js'
 // G-C2 layer (a): compiled, stateless, non-Turing-complete pre-flight guards.
 // Slotted BEFORE the billable evaluate decision below. No agent/LLM in this path.
 import {
@@ -39,11 +40,13 @@ import {
 } from './guards/index.js'
 // G-C2 layer (c): whether a live customer-signed playbook covers a high-risk
 // scope. Read-only; the guard only consumes the resolved boolean.
-import { scopeCoveredByLivePlaybook } from './playbooks/index.js'
+import { playbookWaivesHighRiskGuard } from './playbooks/guard-waiver.js'
 // G-D1: enforcement modes (observe/warn/approval/enforce/emergency).
-import { resolveMode } from './simulation/mode-config.js'
-import { applyMode, classifyRequestRisk } from './simulation/modes.js'
+import { resolveModeForAdmission } from './simulation/mode-config.js'
+import { applyMode, classifyRequestRisk, stricterDecision, type ModeDecision } from './simulation/modes.js'
 import { recordModeObservation } from './simulation/migration-metric.js'
+import { recordAdmissionDecision, recordMandatoryDenial, mandatoryDenialDecision, getAdmissionDecision } from './admission-record.js'
+import { placeWalletHold } from '../payment-rails/wallet-holds.js'
 import { emitToEventSpine } from './simulation/event-spine.js'
 
 // Spend alert dedup: track which delegation+threshold combos have been alerted
@@ -501,6 +504,57 @@ function computeLexicalScore(sourceText: string, outputText: string) {
 // POST /api/v1/evaluate — Policy Evaluation
 // ═══════════════════════════════════════
 
+type EntityOutcome = { deny: false } | { deny: true; code: 'entity_binding_violation' | 'entity_ceiling_exceeded' | 'entity_status_unknown'; reason: string; detail: string }
+
+/**
+ * Look up the entity an agent is bound to and decide whether the binding allows the scope. External
+ * lookup only: no database access, and every failure of the lookup is a denial, never a pass. An
+ * agent with neither entity_id nor endpoint has no binding.
+ */
+export async function checkEntityBinding(agent: any, scopeRequired: string): Promise<EntityOutcome> {
+  const entityId = typeof agent.entity_id === 'string' ? agent.entity_id.trim() : ''
+  const endpoint = typeof agent.entity_verification_endpoint === 'string' ? agent.entity_verification_endpoint.trim() : ''
+  if (!entityId && !endpoint) return { deny: false }
+  const unknown = (detail: string): EntityOutcome =>
+    ({ deny: true, code: 'entity_status_unknown', reason: `Entity binding: the status of entity "${entityId || '(none)'}" could not be established (${detail})`, detail })
+  if (!entityId || !endpoint) return unknown('binding_incomplete')
+  const safety = validateExternalUrl(endpoint)
+  if (!safety.safe) return unknown('endpoint_unsafe')
+  let entity: any
+  try {
+    // A redirect is refused: the URL guard checked this URL, not wherever a redirect points.
+    const res = await fetch(endpoint, { signal: AbortSignal.timeout(3000), redirect: 'error' })
+    if (!res.ok) return unknown(`http_${res.status}`)
+    entity = await res.json()
+  } catch {
+    return unknown('unreachable_or_unreadable')
+  }
+  if (!entity || typeof entity !== 'object' || typeof entity.status !== 'string') return unknown('malformed_response')
+  const ceiling = entity.authority_ceiling
+  if (ceiling !== undefined && ceiling !== null && (!Array.isArray(ceiling) || !ceiling.every((c: unknown) => typeof c === 'string'))) {
+    return unknown('malformed_ceiling')
+  }
+  if (entity.status !== 'active') {
+    return { deny: true, code: 'entity_binding_violation', reason: `Entity binding: entity "${entityId}" status is "${entity.status}"`, detail: 'not_active' }
+  }
+  if (Array.isArray(ceiling)) {
+    const scopeRoot = scopeRequired.split(':')[0]
+    if (!ceiling.includes(scopeRoot) && !ceiling.includes(scopeRequired)) {
+      return { deny: true, code: 'entity_ceiling_exceeded', reason: `Entity binding: scope "${scopeRequired}" exceeds entity authority ceiling [${ceiling.join(', ')}]`, detail: 'ceiling_exceeded' }
+    }
+  }
+  return { deny: false }
+}
+
+// GET /admission-decisions/:evaluationId - the effective admission decision recorded for one
+// evaluation of this tenant, with a check that its stored digest still matches its fields.
+gatewayRouter.get('/admission-decisions/:evaluationId', (req: any, res) => {
+  const tenant: Tenant = req.tenant
+  const row = getAdmissionDecision(tenant.id, String(req.params.evaluationId))
+  if (!row) return res.status(404).json({ error: 'No admission decision recorded for this evaluation' })
+  res.json(row)
+})
+
 gatewayRouter.post('/evaluate', async (req: any, res) => {
   try {
   const tenant: Tenant = req.tenant
@@ -516,6 +570,12 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
   if (!agent_id || !action_type || !scope_required) {
     return res.status(400).json({ error: 'Required: agent_id, action_type, scope_required' })
   }
+  // An optional workflow_id names a per-workflow mode (simulation/mode-config.ts). It is recorded in
+  // the admission decision, so it must be a string when given.
+  if (req.body.workflow_id !== undefined && req.body.workflow_id !== null && typeof req.body.workflow_id !== 'string') {
+    return res.status(400).json({ error: 'workflow_id must be a string' })
+  }
+  const workflowId: string | null = typeof req.body.workflow_id === 'string' && req.body.workflow_id.trim() ? req.body.workflow_id.trim() : null
   const parsedArgs: Record<string, unknown> = (action_args && typeof action_args === 'object') ? action_args : {}
 
   const db = getDB()
@@ -534,8 +594,8 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
   if (arrivalPosture && arrivalPosture.code !== 'agent_not_active') {
     const evalId = randomUUID()
     const durationMs = Date.now() - start
-    db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', arrivalPosture.reason, durationMs, deriveTaskClass(action_type))
+    const admissionDigest = recordMandatoryDenial({ evaluationId: evalId, tenantId: tenant.id, agentId: agent_id, actionType: action_type, actionTarget: action_target || '',
+      scopeRequired: scope_required, reason: arrivalPosture.reason, code: arrivalPosture.code, durationMs, taskClass: deriveTaskClass(action_type), workflowId })
     mintEvaluationReceipt({
       tenantId: tenant.id, agentId: agent_id, evaluationId: evalId,
       verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
@@ -543,53 +603,30 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
     })
     // A posture denial applies in every enforcement mode, so the response says so in
     // effective_verdict and enforced as well, for callers that act on those fields.
-    return res.json({ evaluation_id: evalId, verdict: 'deny', reason: arrivalPosture.reason, violations: [arrivalPosture.code], duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
+    return res.json({ evaluation_id: evalId, admission_digest: admissionDigest, verdict: 'deny', reason: arrivalPosture.reason, violations: [arrivalPosture.code], duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
   }
   if (agent.status !== 'active' && agent.status !== 'restricted') {
     return res.status(404).json({ error: `Agent "${agent_id}" not active (status: ${agent.status})` })
   }
 
-  // Entity binding check (vessenes integration — A2A#1575)
-  //
-  // Security triage 2026-04-11 fix 4: validate the URL before fetch as
-  // defense-in-depth. Registration-time validation is the primary guard,
-  // but any URL stored before that guard existed (or that somehow slipped
-  // past) is still rejected here. The entity binding check falls through
-  // on an unsafe URL; it does not deny the request, because that would
-  // let a tenant weaponize a stored bad URL to deny-list their own agent.
-  const entityUrlSafe = validateExternalUrl(agent.entity_verification_endpoint)
-  if (agent.entity_id && agent.entity_verification_endpoint && entityUrlSafe.safe) {
-    try {
-      const entityRes = await fetch(agent.entity_verification_endpoint, {
-        signal: AbortSignal.timeout(3000)
-      })
-      if (entityRes.ok) {
-        const entity = await entityRes.json() as any
-        if (entity.status !== 'active') {
-          const evalId = randomUUID()
-          const durationMs = Date.now() - start
-          db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', `Entity "${agent.entity_id}" is ${entity.status}`, durationMs, deriveTaskClass(action_type))
-          return res.json({ evaluation_id: evalId, verdict: 'deny', reason: `Entity binding: entity "${agent.entity_id}" status is "${entity.status}"`, violations: ['entity_binding_violation'], duration_ms: durationMs, agent_id, action: { type: action_type, scope_required } })
-        }
-        if (entity.authority_ceiling && Array.isArray(entity.authority_ceiling)) {
-          const scopeRoot = scope_required.split(':')[0]
-          if (!entity.authority_ceiling.includes(scopeRoot) && !entity.authority_ceiling.includes(scope_required)) {
-            const evalId = randomUUID()
-            const durationMs = Date.now() - start
-            db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-              .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', `Scope "${scope_required}" exceeds entity ceiling [${entity.authority_ceiling.join(', ')}]`, durationMs, deriveTaskClass(action_type))
-            return res.json({ evaluation_id: evalId, verdict: 'deny', reason: `Entity binding: scope "${scope_required}" exceeds entity authority ceiling`, violations: ['entity_ceiling_exceeded'], duration_ms: durationMs, agent_id, action: { type: action_type, scope_required } })
-          }
-        }
-      }
-    } catch {
-      console.warn(`[entity-binding] Failed to reach ${agent.entity_verification_endpoint} for agent ${agent_id}`)
+  // Entity binding (vessenes integration, A2A#1575). An agent bound to an entity acts only while
+  // the entity's current status is established as active and the scope is within its ceiling. When
+  // the status cannot be established (incomplete binding, unsafe stored endpoint, timeout, network
+  // error, redirect, non-2xx answer, unreadable answer) the request is denied as entity_status_unknown.
+  // checkEntityBinding only looks the entity up. The denial is recorded here, outside any catch, so a
+  // failure recording it is a 500 and never lets the evaluation continue.
+  const entityOutcome = await checkEntityBinding(agent, scope_required)
+  if (entityOutcome.deny) {
+    const evalId = randomUUID()
+    const durationMs = Date.now() - start
+    const admissionDigest = recordMandatoryDenial({ evaluationId: evalId, tenantId: tenant.id, agentId: agent_id, actionType: action_type, actionTarget: action_target || '',
+      scopeRequired: scope_required, reason: entityOutcome.reason, code: entityOutcome.code, durationMs, taskClass: deriveTaskClass(action_type), workflowId })
+    if (entityOutcome.code === 'entity_status_unknown') {
+      console.warn(`[entity-binding] status unknown for agent ${agent_id}: ${entityOutcome.detail}`)
     }
-  } else if (agent.entity_id && agent.entity_verification_endpoint && !entityUrlSafe.safe) {
-    // URL is stored but fails the SSRF guard. Log once so operators can
-    // find and clean up legacy rows.
-    console.warn(`[entity-binding] Stored endpoint rejected by SSRF guard for agent ${agent_id}: ${entityUrlSafe.reason}`)
+    // Mandatory: returned before mode handling, so it denies in every mode. Both fields say so.
+    return res.json({ evaluation_id: evalId, admission_digest: admissionDigest, verdict: 'deny', reason: entityOutcome.reason, violations: [entityOutcome.code],
+      entity_check: entityOutcome.detail, duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
   }
 
   // Key rotation enforcement: if request includes signing_key, check against retired keys.
@@ -604,19 +641,20 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
     if (rotation && rotation.old_key === signingKey) {
       const evalId = randomUUID()
       const durationMs = Date.now() - start
-      db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', 'Key retired via rotation', durationMs, deriveTaskClass(action_type))
+      const admissionDigest = recordMandatoryDenial({ evaluationId: evalId, tenantId: tenant.id, agentId: agent_id, actionType: action_type, actionTarget: action_target || '',
+        scopeRequired: scope_required, reason: 'Key retired via rotation', code: 'key_retired', durationMs, taskClass: deriveTaskClass(action_type), workflowId })
       mintEvaluationReceipt({
         tenantId: tenant.id, agentId: agent_id, evaluationId: evalId,
         verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
         reason: 'key_retired', delegationId: null,
       })
       return res.json({
-        evaluation_id: evalId, verdict: 'deny',
+        evaluation_id: evalId, admission_digest: admissionDigest, verdict: 'deny',
         reason: 'Key retired via rotation. Use the current key.',
         violations: ['key_retired'],
         duration_ms: durationMs, agent_id,
         action: { type: action_type, target: action_target, scope_required },
+        effective_verdict: 'deny', enforced: true,
       })
     }
   }
@@ -631,13 +669,15 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
   // and never mutates policy - that authority lives at the sink (B2 epoch check,
   // offline) and in the customer-signed playbooks (layer c).
   //
-  // `coveredBySignedPlaybook` is resolved from the playbook registry. A high-risk
-  // scope with no live signed playbook is blocked here: no free-form autonomous
-  // high-risk action exists outside a signed playbook (constraint C1).
+  // `coveredBySignedPlaybook` is resolved by playbookWaivesHighRiskGuard. In this
+  // release no registered playbook waives the guard, because the registry cannot
+  // show that the customer approved a waiver for this agent and its delegation
+  // (playbooks/guard-waiver.ts). A high-risk scope is blocked here: no free-form
+  // autonomous high-risk action exists (constraint C1).
   const guardHighRisk = isScopeHighRisk(scope_required, DEFAULT_HIGH_RISK_SCOPES)
   let guardCoveredByPlaybook = false
   if (guardHighRisk) {
-    try { guardCoveredByPlaybook = scopeCoveredByLivePlaybook(tenant.id, scope_required) }
+    try { guardCoveredByPlaybook = playbookWaivesHighRiskGuard({ tenantId: tenant.id, agentId: agent_id, scope: scope_required }).waived }
     catch { guardCoveredByPlaybook = false } // fail-closed: unresolved => not covered
   }
   const guardCtx: GuardContext = {
@@ -653,15 +693,16 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
   if (guardDecision.verdict === 'block') {
     const gEvalId = randomUUID()
     const gDurationMs = Date.now() - start
-    db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(gEvalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', `Pre-flight guard: ${guardDecision.reason}`, gDurationMs, deriveTaskClass(action_type))
+    const gAdmissionDigest = recordMandatoryDenial({ evaluationId: gEvalId, tenantId: tenant.id, agentId: agent_id, actionType: action_type, actionTarget: action_target || '',
+      scopeRequired: scope_required, reason: `Pre-flight guard: ${guardDecision.reason}`, code: guardDecision.code, durationMs: gDurationMs, taskClass: deriveTaskClass(action_type), workflowId })
     mintEvaluationReceipt({
       tenantId: tenant.id, agentId: agent_id, evaluationId: gEvalId,
       verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
       reason: guardDecision.code, delegationId: null,
     })
     try { getEventBus().emit(tenant.id, { type: 'guard_block', agentId: agent_id, data: { evaluationId: gEvalId, guard: guardDecision.guard, code: guardDecision.code, scope_required, duration_ms: gDurationMs } }) } catch {}
-    return res.json({ evaluation_id: gEvalId, verdict: 'deny', reason: `Pre-flight guard: ${guardDecision.reason}`, violations: [guardDecision.code], duration_ms: gDurationMs, agent_id, action: { type: action_type, target: action_target, scope_required } })
+    // Mandatory: the guard runs before mode handling, so it denies in every mode. Both fields say so.
+    return res.json({ evaluation_id: gEvalId, admission_digest: gAdmissionDigest, verdict: 'deny', reason: `Pre-flight guard: ${guardDecision.reason}`, violations: [guardDecision.code], duration_ms: gDurationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
   }
 
   // C2: Atomic delegation check + spend update (prevents TOCTOU double-spend)
@@ -698,6 +739,7 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
     freshnessGate = null
   }
 
+
   const evalResult = db.transaction(() => {
     // The acting agent's posture was checked when the request arrived, before the awaits above.
     // Read it again here, inside the write transaction, so the decision and any spend debit use
@@ -709,7 +751,9 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
       const durationMs = Date.now() - start
       db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, 'deny', postureDenial.reason, durationMs, deriveTaskClass(action_type))
-      return { verdict: 'deny', reason: postureDenial.reason, violations: [postureDenial.code], durationMs, delegation: null, postureDenial }
+      const admissionDigest = recordAdmissionDecision(mandatoryDenialDecision({ evaluationId: evalId, tenantId: tenant.id, agentId: agent_id, actionType: action_type,
+        actionTarget: action_target || '', scopeRequired: scope_required, reason: postureDenial.reason, code: postureDenial.code, workflowId }))
+      return { verdict: 'deny', reason: postureDenial.reason, violations: [postureDenial.code], durationMs, delegation: null, postureDenial, modeDecision: null, modeFailure: null, modeSource: null, risk: null, admissionDigest }
     }
 
     const delegation = db.prepare(`
@@ -820,6 +864,29 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
       }
     }
 
+    // ── G-D1: the enforcement mode, decided inside this transaction and before any debit ──
+    // `verdict` is the RAW policy decision (a violation is a violation, recorded faithfully in
+    // policy_evaluations and the minted receipt). The mode decides the CONSEQUENCE the caller
+    // sees: observe/warn never block (evidence only), approval blocks only high-risk for sign-off,
+    // enforce blocks every violation, emergency additionally fails closed on high-risk permits.
+    // Deciding it here means a request the mode blocks is never debited. A mode configuration that
+    // cannot be read, or that names an unsupported mode, blocks instead of falling back to observe.
+    // The caller names the workflow, so a workflow mode can only make the tenant's decision
+    // stricter (stricterDecision), never let through what the tenant mode holds.
+    const resolution = resolveModeForAdmission(tenant.id, workflowId)
+    const risk = classifyRequestRisk({ scopeRequired: scope_required, violations, estimatedCost: estimated_cost ?? null })
+    const rawForMode = verdict === 'permit' ? 'permit' as const : 'deny' as const
+    let modeDecision: ModeDecision | null = null
+    let modeSource: string | null = null
+    if ('tenant' in resolution) {
+      const tenantDecision = applyMode({ rawVerdict: rawForMode, risk, mode: resolution.tenant.mode })
+      const workflowDecision = resolution.workflow ? applyMode({ rawVerdict: rawForMode, risk, mode: resolution.workflow.mode }) : null
+      modeDecision = stricterDecision(tenantDecision, workflowDecision)
+      modeSource = modeDecision === tenantDecision ? resolution.tenant.source : 'workflow'
+    }
+    const modeFailure: string | null = 'reason' in resolution ? resolution.reason : null
+    const blocked = modeFailure !== null || (modeDecision !== null && modeDecision.blocked)
+
     const reason = verdict === 'permit'
       ? `Permitted: scope "${scope_required}" authorized`
       : `Denied: ${violations.join('; ')}`
@@ -828,7 +895,10 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
     db.prepare(`INSERT INTO policy_evaluations (id, tenant_id, agent_id, action_type, action_target, scope_required, verdict, reason, duration_ms, task_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(evalId, tenant.id, agent_id, action_type, action_target || '', scope_required, verdict, reason, durationMs, deriveTaskClass(action_type))
 
-    if (verdict === 'permit' && estimated_cost && estimated_cost > 0 && delegation) {
+    let debitAmount = 0
+    let debitCents = 0
+    if (verdict === 'permit' && !blocked && estimated_cost && estimated_cost > 0 && delegation) {
+      // Only a permit the mode lets through is debited.
       // Defense in depth: only ever ADD a positive amount to spend_used. A non-positive cost is
       // already denied above, so this never runs for one, but the guard makes a budget refund
       // structurally impossible from this path.
@@ -841,9 +911,24 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
       // transaction rather than debiting a chain nobody checked.
       if (!chainRows) throw new Error('chain spend rows missing at debit: refusing to debit an unchecked chain')
       applyChainSpend(db, chainRows, estimated_cost, inc_cents)
+      debitAmount = estimated_cost
+      debitCents = inc_cents
     }
 
-    return { verdict, reason, violations, durationMs, delegation, postureDenial: null }
+    // The effective admission decision, in the same transaction as the debit it describes.
+    const admissionDigest = recordAdmissionDecision({
+      evaluationId: evalId, tenantId: tenant.id, agentId: agent_id, actionType: action_type, actionTarget: action_target || '',
+      scopeRequired: scope_required, rawVerdict: verdict === 'permit' ? 'permit' : 'deny',
+      workflowId, tenantMode: 'tenant' in resolution ? resolution.tenant.mode : null,
+      tenantModeSource: 'tenant' in resolution ? resolution.tenant.source : null,
+      workflowMode: 'tenant' in resolution && resolution.workflow ? resolution.workflow.mode : null,
+      mode: modeDecision ? modeDecision.mode : null, modeSource, modeError: modeFailure, risk,
+      effect: modeDecision ? modeDecision.effect : 'block', effectiveVerdict: blocked ? 'deny' : 'permit',
+      policyReason: reason, modeReason: modeDecision ? modeDecision.modeReason : modeFailure,
+      delegationId: delegation ? delegation.id : null, debitAmount, debitCents, decidedAt: new Date().toISOString(),
+    })
+
+    return { verdict, reason, violations, durationMs, delegation, postureDenial: null, modeDecision, modeFailure, modeSource, risk, admissionDigest }
   }).immediate()
 
   const { verdict, reason, violations, durationMs, delegation } = evalResult
@@ -856,39 +941,41 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
       verdict: 'deny', actionType: action_type, scopeRequired: scope_required,
       reason: evalResult.postureDenial.code, delegationId: null,
     })
-    return res.json({ evaluation_id: evalId, verdict: 'deny', reason, violations, duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
+    return res.json({ evaluation_id: evalId, admission_digest: evalResult.admissionDigest, verdict: 'deny', reason, violations, duration_ms: durationMs, agent_id, action: { type: action_type, target: action_target, scope_required }, effective_verdict: 'deny', enforced: true })
   }
 
-  // ── G-D1: apply the enforcement mode ──────────────────────────────
-  // `verdict` above is the RAW policy decision (a violation is a violation,
-  // recorded faithfully in policy_evaluations and the minted receipt). The
-  // active mode decides the CONSEQUENCE the caller actually sees: observe/warn
-  // never block (evidence only), approval blocks only high-risk for sign-off,
-  // enforce blocks every violation, emergency additionally fails closed on
-  // high-risk permits. The body accepts an optional workflow_id so a single
-  // tenant can run different workflows at different rollout stages.
-  const workflowId = (req.body.workflow_id as string) || null
-  const mode = resolveMode(tenant.id, workflowId)
-  const risk = classifyRequestRisk({ scopeRequired: scope_required, violations, estimatedCost: estimated_cost ?? null })
-  const modeDecision = applyMode({ rawVerdict: verdict === 'permit' ? 'permit' : 'deny', risk, mode })
+  // The mode was decided inside the transaction above (G-D1). modeFailure is set when the mode
+  // configuration could not be read or named an unsupported mode, and the request was blocked.
+  const { modeDecision, modeFailure, modeSource } = evalResult
+  const risk = evalResult.risk!
+  const mode = modeDecision ? modeDecision.mode : null
+  const blocked = modeFailure !== null || (modeDecision !== null && modeDecision.blocked)
 
   // Effective verdict the caller sees. permit unless the mode chose to stop it.
-  const effectiveVerdict = modeDecision.blocked ? 'deny' : 'permit'
+  const effectiveVerdict = blocked ? 'deny' : 'permit'
 
   // Record the migration signal (would-have-been-denied or a real block) so the
   // migration metric can answer "is it safe to graduate to enforce yet".
-  recordModeObservation({
-    tenantId: tenant.id, agentId: agent_id, workflowId, evaluationId: evalId,
-    scopeRequired: scope_required, decision: modeDecision,
-  })
-  if (modeDecision.wouldHaveBeenDenied || modeDecision.blocked) {
+  if (modeDecision) {
+    recordModeObservation({
+      tenantId: tenant.id, agentId: agent_id, workflowId, evaluationId: evalId,
+      scopeRequired: scope_required, decision: modeDecision,
+    })
+  }
+  if (modeFailure) {
+    console.error(`[mode-config] ${modeFailure} for tenant ${tenant.id}: request blocked`)
+    emitToEventSpine(tenant.id, 'mode_observation', {
+      agent_id: agent_id, evaluation_id: evalId, mode: null, effect: 'block', risk,
+      would_have_been_denied: false, blocked: true, mode_error: modeFailure,
+    })
+  } else if (modeDecision && (modeDecision.wouldHaveBeenDenied || modeDecision.blocked)) {
     emitToEventSpine(tenant.id, 'mode_observation', {
       agent_id: agent_id, evaluation_id: evalId, mode, effect: modeDecision.effect, risk,
       would_have_been_denied: modeDecision.wouldHaveBeenDenied, blocked: modeDecision.blocked,
     })
   }
 
-  try { getEventBus().emit(tenant.id, { type: verdict === 'permit' ? 'evaluation' : 'denial', agentId: agent_id, data: { evaluationId: evalId, action_type, scope_required, verdict, reason, duration_ms: durationMs, mode, effect: modeDecision.effect } }) } catch {}
+  try { getEventBus().emit(tenant.id, { type: verdict === 'permit' ? 'evaluation' : 'denial', agentId: agent_id, data: { evaluationId: evalId, action_type, scope_required, verdict, reason, duration_ms: durationMs, mode, effect: modeDecision ? modeDecision.effect : 'block', ...(modeFailure ? { mode_error: modeFailure } : {}) } }) } catch {}
 
   mintEvaluationReceipt({
     tenantId: tenant.id, agentId: agent_id, evaluationId: evalId,
@@ -900,7 +987,7 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
   // `policy_evaluations` (inserted via mintEvaluationReceipt above) is
   // the single source of truth and is what `checkEvaluationLimit` reads.
 
-  if (verdict === 'permit' && estimated_cost && delegation) {
+  if (verdict === 'permit' && !blocked && estimated_cost && delegation) {
     try { getEventBus().emit(tenant.id, { type: 'spend_update', agentId: agent_id, data: { delegation_id: delegation.id, spend_used: (delegation.spend_used || 0) + estimated_cost, spend_limit: delegation.spend_limit } }) } catch {}
   }
   if (delegation?.spend_limit && (delegation.spend_used || 0) > delegation.spend_limit * 0.8) {
@@ -910,8 +997,9 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
     try { getEventBus().emit(tenant.id, { type: 'alert', agentId: agent_id, data: { alert_type: 'spend_threshold', severity: 'warning' } }) } catch {}
   }
 
-  // Spend alert emails (80% and 95% thresholds, deduplicated)
-  if (verdict === 'permit' && delegation?.spend_limit && estimated_cost) {
+  // Spend alert emails (80% and 95% thresholds, deduplicated). Only a debited permit counts:
+  // a permit the mode blocked spent nothing.
+  if (verdict === 'permit' && !blocked && delegation?.spend_limit && estimated_cost) {
     const newSpent = (delegation.spend_used || 0) + estimated_cost
     const pct = (newSpent / delegation.spend_limit) * 100
     for (const threshold of [80, 95]) {
@@ -982,6 +1070,7 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
   //                        shadow signal an operator watches before enforcing.
   res.json({
     evaluation_id: evalId,
+    admission_digest: evalResult.admissionDigest,
     verdict,
     reason,
     violations: violations.length > 0 ? violations : undefined,
@@ -991,10 +1080,12 @@ gatewayRouter.post('/evaluate', async (req: any, res) => {
     agent_id,
     action: { type: action_type, target: action_target, scope_required },
     mode,
+    mode_source: modeSource,
     effective_verdict: effectiveVerdict,
-    enforced: modeDecision.blocked,
-    mode_effect: modeDecision.effect,
-    would_have_been_denied: modeDecision.wouldHaveBeenDenied,
+    enforced: blocked,
+    mode_effect: modeDecision ? modeDecision.effect : 'block',
+    would_have_been_denied: modeDecision ? modeDecision.wouldHaveBeenDenied : false,
+    ...(modeFailure ? { mode_error: modeFailure } : {}),
     risk,
   })
   } catch (e) {
@@ -1024,7 +1115,7 @@ gatewayRouter.post('/receipt', (req: any, res) => {
   // preimage is canonicalize(receipt MINUS its signature field), verified against the signer's
   // REGISTERED public key (agents.public_key, looked up by tenant + agent_id). Fail closed: an
   // unknown agent, an unparseable payload, or a bad/missing signature is rejected, never stored.
-  const agentRow = db.prepare(`SELECT public_key FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenant.id, agent_id) as any
+  const agentRow = db.prepare(`SELECT public_key, key_generation FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenant.id, agent_id) as any
   if (!agentRow || !agentRow.public_key) {
     return res.status(404).json({ error: `Agent "${agent_id}" not registered in this tenant; cannot verify receipt signature` })
   }
@@ -1041,7 +1132,10 @@ gatewayRouter.post('/receipt', (req: any, res) => {
   const { signature: _embeddedSig, ...unsigned } = receiptObj
   let sigOk = false
   try {
-    sigOk = apsVerify(apsCanonicalize(unsigned), String(signature), String(agentRow.public_key))
+    // GHSA-72cm-hhw9-f66f: the pinned SDK verify accepts a small-order key or R, under which one
+    // signature verifies for every message. Refuse such key material before believing the signature.
+    sigOk = isAdmissibleKeyMaterialHex(String(agentRow.public_key), String(signature))
+      && apsVerify(apsCanonicalize(unsigned), String(signature), String(agentRow.public_key))
   } catch {
     sigOk = false // fail closed on any canonicalize/verify error
   }
@@ -1050,8 +1144,11 @@ gatewayRouter.post('/receipt', (req: any, res) => {
   }
 
   const receiptId = randomUUID()
-  db.prepare(`INSERT INTO receipts (id, tenant_id, evaluation_id, agent_id, action_type, verdict, execution_result, signature, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(receiptId, tenant.id, evaluation_id || null, agent_id, action_type || '', verdict || '', execution_result || '', signature, typeof payload === 'string' ? payload : JSON.stringify(payload))
+  // Store the key the signature was verified under and its generation, from this verification, so
+  // a later rotation cannot change which key the stored receipt is shown to have been checked against.
+  db.prepare(`INSERT INTO receipts (id, tenant_id, evaluation_id, agent_id, action_type, verdict, execution_result, signature, payload, verified_public_key, verified_key_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(receiptId, tenant.id, evaluation_id || null, agent_id, action_type || '', verdict || '', execution_result || '', signature, typeof payload === 'string' ? payload : JSON.stringify(payload),
+      String(agentRow.public_key), agentRow.key_generation ?? null)
 
   try { getEventBus().emit(tenant.id, { type: 'receipt_stored', agentId: agent_id, data: { receiptId, evaluationId: evaluation_id, action_type, verdict } }) } catch {}
 
@@ -1135,11 +1232,11 @@ gatewayRouter.post('/receipts/bilateral', (req: any, res) => {
   const db = getDB()
   // agent_id + tenant binding: BOTH counterparties must be registered in THIS tenant, and (panel F5)
   // BOTH must be active. A revoked/suspended key must not mint an attestation.
-  const reqRow = db.prepare(`SELECT public_key, status FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenant.id, requestingAgentId) as any
+  const reqRow = db.prepare(`SELECT public_key, status, key_generation FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenant.id, requestingAgentId) as any
   if (!reqRow || !reqRow.public_key) {
     return res.status(404).json({ error: `Requesting agent "${requestingAgentId}" not registered in this tenant; cannot verify receipt` })
   }
-  const srvRow = db.prepare(`SELECT public_key, status FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenant.id, servingAgentId) as any
+  const srvRow = db.prepare(`SELECT public_key, status, key_generation FROM agents WHERE tenant_id = ? AND agent_id = ?`).get(tenant.id, servingAgentId) as any
   if (!srvRow || !srvRow.public_key) {
     return res.status(404).json({ error: `Serving agent "${servingAgentId}" not registered in this tenant; cannot verify receipt` })
   }
@@ -1162,6 +1259,19 @@ gatewayRouter.post('/receipts/bilateral', (req: any, res) => {
     v = verifyBilateralReceipt(receipt, String(reqRow.public_key), String(srvRow.public_key))
   } catch {
     return res.status(400).json({ error: 'Bilateral receipt verification failed (unparseable or malformed receipt); rejected' })
+  }
+  // GHSA-72cm-hhw9-f66f: the pinned SDK verify accepts a small-order key or R. A side whose
+  // registered key or signature R is inadmissible is treated as not verified, so a present
+  // signature from it is rejected as a forgery below and never counts toward attestation.
+  {
+    const reqAdmissible = isAdmissibleKeyMaterialHex(String(reqRow.public_key), requestingAgentSignature)
+    const srvAdmissible = isAdmissibleKeyMaterialHex(String(srvRow.public_key), servingAgentSignature)
+    v = {
+      ...v,
+      requestingAgentSignatureValid: v.requestingAgentSignatureValid && reqAdmissible,
+      servingAgentSignatureValid: v.servingAgentSignatureValid && srvAdmissible,
+      outcomeConsistent: v.outcomeConsistent && reqAdmissible && srvAdmissible,
+    }
   }
 
   // A PRESENT signature that does not verify is a forgery/tamper. Fail closed, never store.
@@ -1209,8 +1319,13 @@ gatewayRouter.post('/receipts/bilateral', (req: any, res) => {
 
   const rowId = randomUUID()
   try {
-    db.prepare(`INSERT INTO bilateral_receipts (id, tenant_id, receipt_id, requesting_agent_id, serving_agent_id, delegation_id, status, requesting_sig_valid, serving_sig_valid, outcome_consistent, timing_valid, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(rowId, tenant.id, String(receipt.receiptId), requestingAgentId, servingAgentId, receipt.delegationId || null, status, reqValid ? 1 : 0, srvValid ? 1 : 0, v.outcomeConsistent ? 1 : 0, v.timingValid ? 1 : 0, JSON.stringify(receipt))
+    // Each side's verification context is stored only for a signature that verified: the key it was
+    // verified under and that key's generation. A side with no valid signature has none.
+    db.prepare(`INSERT INTO bilateral_receipts (id, tenant_id, receipt_id, requesting_agent_id, serving_agent_id, delegation_id, status, requesting_sig_valid, serving_sig_valid, outcome_consistent, timing_valid, payload,
+        requesting_verified_public_key, requesting_verified_key_generation, serving_verified_public_key, serving_verified_key_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(rowId, tenant.id, String(receipt.receiptId), requestingAgentId, servingAgentId, receipt.delegationId || null, status, reqValid ? 1 : 0, srvValid ? 1 : 0, v.outcomeConsistent ? 1 : 0, v.timingValid ? 1 : 0, JSON.stringify(receipt),
+        reqValid ? String(reqRow.public_key) : null, reqValid ? (reqRow.key_generation ?? null) : null,
+        srvValid ? String(srvRow.public_key) : null, srvValid ? (srvRow.key_generation ?? null) : null)
   } catch (e: any) {
     if (String(e?.message || '').includes('UNIQUE')) {
       return res.status(409).json({ error: `Receipt "${receipt.receiptId}" already recorded for this tenant; replay rejected` })
@@ -1270,9 +1385,8 @@ gatewayRouter.post('/revoke', async (req: any, res) => {
       .run(tenant.id, target_id)
     const result = db.prepare(`UPDATE delegations SET status = 'revoked', revoked_at = datetime('now') WHERE tenant_id = ? AND (child_agent_id = ? OR parent_agent_id = ?)`)
       .run(tenant.id, target_id, target_id)
-    // Freeze agent wallet as part of revocation cascade
-    db.prepare(`UPDATE agent_wallets SET status = 'frozen' WHERE tenant_id = ? AND agent_id = ? AND status = 'active'`)
-      .run(tenant.id, target_id)
+    // Freeze agent wallet as part of revocation cascade, with a terminal revocation hold.
+    placeWalletHold(db, { tenantId: tenant.id, agentId: target_id, kind: 'revocation', reason: 'agent revoked' })
     cascadeCount = result.changes
   } else if (target_type === 'delegation') {
     // C1 (Day 217): revokes ONLY this row. Direct target only -- there is no downstream cascade here
@@ -1334,6 +1448,12 @@ gatewayRouter.post('/agents', (req: any, res) => {
   const { agent_id, public_key, did, name, agent_type, entity_id, entity_verification_endpoint, metadata } = req.body
   if (!agent_id || !public_key) {
     return res.status(400).json({ error: 'Required: agent_id, public_key' })
+  }
+  // GHSA-72cm-hhw9-f66f: never store a key under which the pinned SDK verify would accept one
+  // signature for every message. A value that is not 64 hex chars can never verify at all (the SDK
+  // verify refuses it on length), so it is left to the existing behaviour; see refusesRegisteredKey.
+  if (refusesRegisteredKey(public_key)) {
+    return res.status(400).json({ error: INADMISSIBLE_KEY_ERROR, code: 'public_key_inadmissible' })
   }
   // Consilium policy: is_root is NEVER self-service. A client-supplied `is_root` is ignored here;
   // root designation is the audited admin action POST /api/v1/root-designations. New agents are
@@ -3016,21 +3136,33 @@ gatewayRouter.post('/agents/:agentId/posture', (req: any, res) => {
   }
 
   const db = getDB()
-  const agent = db.prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`)
-    .get(tenant.id, agentId) as any
-  if (!agent) return res.status(404).json({ error: 'Agent not found' })
-
-  const oldStatus = agent.status || 'active'
   const now = new Date().toISOString()
   const scopesJson = restricted_scopes ? JSON.stringify(restricted_scopes) : null
 
-  // Update agent status
-  db.prepare(`UPDATE agents SET status = ?, restricted_scopes = ?, posture_reason = ?, posture_updated_at = ? WHERE tenant_id = ? AND agent_id = ?`)
-    .run(status, status === 'restricted' ? scopesJson : null, reason, now, tenant.id, agentId)
-
-  // Log posture event
-  db.prepare(`INSERT INTO posture_events (tenant_id, agent_id, old_status, new_status, restricted_scopes, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-    .run(tenant.id, agentId, oldStatus, status, scopesJson, reason, tenant.id)
+  // The current status is read and replaced in one IMMEDIATE transaction, so the checks below
+  // decide on the row the update replaces. Revocation is terminal for the agent: this route never
+  // changes a revoked agent. A frozen agent is restored only through the thaw procedure
+  // (proposeThaw, addThawApproval, finalizeThaw in revocation/freeze.ts), never here. Revoked
+  // delegation rows are not touched by this route in any case.
+  const change = db.transaction((): { http: number; body?: Record<string, unknown>; oldStatus?: string } => {
+    const agent = db.prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+      .get(tenant.id, agentId) as any
+    if (!agent) return { http: 404, body: { error: 'Agent not found' } }
+    const current = agent.status || 'active'
+    if (current === 'revoked') {
+      return { http: 409, body: { error: 'Agent is revoked. Revocation is terminal for the agent, so the posture route cannot change it.', code: 'agent_revoked_terminal' } }
+    }
+    if (current === 'frozen') {
+      return { http: 409, body: { error: 'Agent is frozen. Restore it through the thaw procedure, not the posture route.', code: 'agent_frozen_requires_thaw' } }
+    }
+    db.prepare(`UPDATE agents SET status = ?, restricted_scopes = ?, posture_reason = ?, posture_updated_at = ? WHERE tenant_id = ? AND agent_id = ?`)
+      .run(status, status === 'restricted' ? scopesJson : null, reason, now, tenant.id, agentId)
+    db.prepare(`INSERT INTO posture_events (tenant_id, agent_id, old_status, new_status, restricted_scopes, reason, changed_by) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(tenant.id, agentId, current, status, scopesJson, reason, tenant.id)
+    return { http: 200, oldStatus: current }
+  }).immediate()
+  if (change.http !== 200) return res.status(change.http).json(change.body)
+  const oldStatus = change.oldStatus as string
   try { getEventBus().emit(tenant.id, { type: 'posture_update', agentId, data: { old_status: oldStatus, new_status: status, reason, restricted_scopes: restricted_scopes || null } }) } catch {}
 
   res.json({ agent_id: agentId, old_status: oldStatus, new_status: status, reason, restricted_scopes: restricted_scopes || null, changed_at: now })

@@ -112,9 +112,51 @@ export function selectRevocationMode(tier: RiskTier): 'on-accept' | 'on-process'
   }
 }
 
+/** How far in the future a validAt may lie before it is refused, for clock skew. */
+export const FRESHNESS_FUTURE_SKEW_MS = 5 * 60_000
+
+/**
+ * The instant an RFC 3339 date-time names, in milliseconds, or null. Strict on purpose: Date.parse
+ * also accepts local times without an offset, free-form dates and impossible ones it silently moves
+ * (2026-02-30 becomes 2026-03-02), so a value it reads is not thereby a valid timestamp. The SDK's
+ * freshness functions in the pinned version (GHSA-r2fw-x6mg-f6h8) only ever see values this accepts.
+ *
+ * Accepted profile, narrower than RFC 3339: YYYY-MM-DDTHH:MM:SS with a four-digit year 0000 to 9999,
+ * an uppercase T, an optional fraction of 1 to 9 digits (truncated to milliseconds), and Z or an
+ * offset +HH:MM or -HH:MM in uppercase. Calendar dates are proleptic Gregorian (year 0000 is a leap
+ * year). Seconds run 00 to 59: a leap second (60) is refused. Years are computed with
+ * setUTCFullYear, not Date.UTC, which reads years 0 to 99 as 1900 to 1999.
+ */
+export function parseRfc3339Instant(value: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.exec(value)
+  if (!m) return null
+  const [year, month, day, hour, minute, second] = m.slice(1, 7).map(Number)
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+  if (day < 1 || day > daysInMonth) return null
+  let offsetMinutes = 0
+  if (m[8] !== 'Z') {
+    const oh = Number(m[8].slice(1, 3))
+    const om = Number(m[8].slice(4, 6))
+    if (oh > 23 || om > 59) return null
+    offsetMinutes = (m[8][0] === '-' ? -1 : 1) * (oh * 60 + om)
+  }
+  const fraction = m[7] ? Number(m[7].slice(1, 4).padEnd(3, '0')) : 0
+  const d = new Date(0)
+  d.setUTCFullYear(year, month - 1, day)
+  d.setUTCHours(hour, minute, second, fraction)
+  const ms = d.getTime() - offsetMinutes * 60_000
+  return Number.isFinite(ms) ? ms : null
+}
+
 /**
  * Parse the additive freshness fields from a request/contract into an
  * `AttestationFreshness` descriptor, or null when none was supplied.
+ *
+ * Trust boundary: the descriptor comes from the caller and is not signed or checked against its
+ * source. The tier gate therefore stops an honest caller whose evidence is stale. It does not stop
+ * a caller that misstates when its evidence was produced.
  *
  * Accepted shapes (all optional, backward-compatible):
  *   - `freshness`: a full `{ type, validAt, ttl?, maxAge? }` object, OR
@@ -123,7 +165,7 @@ export function selectRevocationMode(tier: RiskTier): 'on-accept' | 'on-process'
  * Anything malformed returns null (no descriptor); the tier engine then treats
  * the action as having no freshness evidence.
  */
-export function parseFreshnessDescriptor(input: unknown): AttestationFreshness | null {
+export function parseFreshnessDescriptor(input: unknown, now: Date = new Date()): AttestationFreshness | null {
   if (!input || typeof input !== 'object') return null
   const raw = input as Record<string, unknown>
 
@@ -132,10 +174,14 @@ export function parseFreshnessDescriptor(input: unknown): AttestationFreshness |
 
   const validAt = (raw.validAt ?? raw.valid_at)
   if (typeof validAt !== 'string' || validAt.length === 0) return null
-  // Reject a validAt that is not a parseable ISO timestamp.
-  if (Number.isNaN(Date.parse(validAt))) return null
+  // Reject a validAt that is not a strict RFC 3339 instant, or that lies in the future beyond skew.
+  const validAtMs = parseRfc3339Instant(validAt)
+  if (validAtMs === null) return null
+  if (validAtMs > now.getTime() + FRESHNESS_FUTURE_SKEW_MS) return null
 
-  const out: AttestationFreshness = { type, validAt }
+  // The SDK gets the instant this parser read, written out in one canonical form, so the validated
+  // time and the time the SDK computes freshness from are the same.
+  const out: AttestationFreshness = { type, validAt: new Date(validAtMs).toISOString() }
 
   const ttl = raw.ttl
   if (typeof ttl === 'number' && Number.isFinite(ttl) && ttl >= 0) out.ttl = ttl
@@ -175,7 +221,7 @@ export async function runFreshnessGate(opts: {
     delegationTier: opts.delegationTier,
   })
 
-  const freshness = parseFreshnessDescriptor(opts.freshnessInput)
+  const freshness = parseFreshnessDescriptor(opts.freshnessInput, opts.now)
   const { isFresh, computeAge } = await getFreshnessFns()
 
   const result = evaluateFreshnessTier({
