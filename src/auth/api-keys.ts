@@ -113,7 +113,9 @@ export function authenticateKey(rawKey: string): Tenant | null {
 
 /**
  * The only routes a tenant_admin key authenticates on: approver register,
- * list and revoke, and the read-only account summary. An allowlist, so a
+ * list and revoke, the read-only account summary, agent key rotation
+ * register (needed for emergency rotation), and reading or changing the
+ * enforcement mode (changing it needs this key). An allowlist, so a
  * route added later is closed to admin keys until it is listed here.
  * Everything else, including approval open/sign/decide/receipt and runtime
  * rotate-key/regenerate-key, refuses an admin key. The admin key therefore
@@ -129,6 +131,16 @@ export const TENANT_ADMIN_ROUTES: ReadonlyArray<{ method: string; path: RegExp }
   { method: 'GET', path: /^\/api\/v1\/approvers\/?$/i },
   { method: 'POST', path: /^\/api\/v1\/approvers\/?$/i },
   { method: 'POST', path: /^\/api\/v1\/approvers\/[^/]+\/revoke\/?$/i },
+  // Agent key rotation register. Emergency mode requires a tenant_admin key
+  // (src/gateway/key-rotation.ts), so the admin key must reach this route.
+  // Planned mode still needs the old key's signature, whichever key calls it.
+  // Activation (/key-rotation/activate) is not listed: runtime keys only.
+  { method: 'POST', path: /^\/api\/v1\/key-rotation\/?$/i },
+  // Enforcement modes. Changing a mode requires a tenant_admin key (simulation/router.ts), so the
+  // admin key must reach PUT. It can also read the mode and the migration metric.
+  { method: 'GET', path: /^\/api\/v1\/modes\/?$/i },
+  { method: 'PUT', path: /^\/api\/v1\/modes\/?$/i },
+  { method: 'GET', path: /^\/api\/v1\/modes\/migration-metric\/?$/i },
 ]
 
 export function tenantAdminRouteAllowed(method: string, originalUrl: string): boolean {

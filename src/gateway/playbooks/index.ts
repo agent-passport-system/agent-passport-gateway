@@ -42,6 +42,7 @@ import { randomUUID, createHash } from 'node:crypto'
 import { getDB } from '../../db/schema.js'
 import { getGatewayIdentity } from '../identity.js'
 import { getEventBus } from '../events.js'
+import { actingAgentPostureDenial, checkBoundAuthorityChain } from '../enforce.js'
 
 // ── B2 revocation engine (NOT merged into this base). Read-only public surface
 //    at gw-b2-revocation/src/gateway/revocation/index.ts. We depend
@@ -130,6 +131,102 @@ export interface PlaybookFireRecord {
   reviewedBy: string | null
 }
 
+/** The SDK-backed scope matcher /evaluate uses (enforce.ts getScopeAuthorizes). */
+export type ScopeAuthorizes = (scopes: string[], required: string) => boolean
+
+/** A registration or fire refused because the authority the playbook names does not hold. */
+export class PlaybookAuthorityError extends Error {
+  readonly code: string
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'PlaybookAuthorityError'
+    this.code = code
+  }
+}
+
+// The delegation ids and agent ids on a delegation's bound path, from the delegation up to its
+// origination row. Only called after checkBoundAuthorityChain accepted the chain, so the walk ends.
+// The cap mirrors that checker's hop limit.
+function boundPath(tenantId: string, delegationId: string): { delegationIds: Set<string>; agentIds: Set<string> } {
+  const db = getDB()
+  const delegationIds = new Set<string>()
+  const agentIds = new Set<string>()
+  let currentId: string | null = delegationId
+  let first = true
+  while (currentId && delegationIds.size < 64) {
+    const row = db.prepare(
+      `SELECT id, parent_agent_id, child_agent_id, parent_delegation_id FROM delegations WHERE tenant_id = ? AND id = ?`,
+    ).get(tenantId, currentId) as any
+    if (!row || delegationIds.has(row.id)) break
+    delegationIds.add(row.id)
+    if (first) { agentIds.add(row.child_agent_id); first = false }
+    agentIds.add(row.parent_agent_id)
+    currentId = row.parent_delegation_id || null
+  }
+  return { delegationIds, agentIds }
+}
+
+/**
+ * Why the delegated authority a playbook names cannot back these response scopes now, or null
+ * when it can. Runs inside the caller's transaction. The playbook's delegation must be a
+ * delegation row of this tenant, active, on a live bound chain (checkBoundAuthorityChain, the
+ * checker /evaluate uses), and must grant every scope under the SDK scope matcher
+ * (scopeAuthorizes), comparing scope with scope. The playbook's subject must be on that
+ * delegation's bound path: the delegation or one of its bound ancestors for a delegation subject,
+ * its child agent or one of the chain's grantors for an agent subject. The delegation's child is
+ * the agent that exercises the responses, so its posture must allow every scope.
+ *
+ * This is authority to act. It is not permission to waive the high-risk guard (guard-waiver.ts).
+ */
+export function playbookAuthorityProblem(
+  tenantId: string,
+  pb: { delegationId: string; subjectKind: PlaybookSubjectKind; subjectId: string },
+  scopes: string[],
+  scopeAuthorizes: ScopeAuthorizes,
+): { code: string; reason: string } | null {
+  const db = getDB()
+  const delegation = db.prepare(
+    `SELECT id, child_agent_id, scope, status FROM delegations WHERE tenant_id = ? AND id = ?`,
+  ).get(tenantId, pb.delegationId) as any
+  if (!delegation) {
+    return { code: 'playbook_delegation_not_found', reason: `Delegation "${pb.delegationId}" is not a delegation of this tenant` }
+  }
+  if (delegation.status !== 'active') {
+    return { code: 'playbook_delegation_inactive', reason: `Delegation "${pb.delegationId}" is ${delegation.status}` }
+  }
+  const chain = checkBoundAuthorityChain(db, tenantId, delegation.id)
+  if (!chain.ok) {
+    return { code: 'playbook_chain_invalid', reason: `Delegation authority chain is invalid (code=${chain.code}, hop=${chain.hop})` }
+  }
+  const path = boundPath(tenantId, delegation.id)
+  const onPath = pb.subjectKind === 'agent' ? path.agentIds.has(pb.subjectId) : path.delegationIds.has(pb.subjectId)
+  if (!onPath) {
+    return { code: 'playbook_subject_off_chain', reason: `Subject ${pb.subjectKind} "${pb.subjectId}" is not on the bound path of delegation "${pb.delegationId}"` }
+  }
+  const granted = String(delegation.scope || '').split(',').map((s: string) => s.trim()).filter(Boolean)
+  for (const scope of scopes) {
+    if (!scopeAuthorizes(granted, scope)) {
+      return { code: 'playbook_scope_not_delegated', reason: `Scope "${scope}" is not granted by delegation "${pb.delegationId}"` }
+    }
+  }
+  const actor = db.prepare(`SELECT status, restricted_scopes FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+    .get(tenantId, delegation.child_agent_id) as any
+  for (const scope of scopes) {
+    const denial = actingAgentPostureDenial(actor, scope)
+    if (denial) {
+      return { code: 'playbook_agent_posture', reason: `Acting agent "${delegation.child_agent_id}" (${denial.code}): ${denial.reason}` }
+    }
+  }
+  return null
+}
+
+function validResponses(responses: unknown): responses is PlaybookResponse[] {
+  return Array.isArray(responses) && responses.length > 0 && responses.every((r: any) =>
+    r && typeof r.responseId === 'string' && r.responseId !== '' &&
+    typeof r.action === 'string' && r.action !== '' &&
+    typeof r.scope === 'string' && r.scope.trim() !== '')
+}
+
 /** Initialize playbook registry tables. Idempotent; call once at startup. */
 export function initPlaybookTables(): void {
   const db = getDB()
@@ -174,9 +271,12 @@ export function initPlaybookTables(): void {
  * scoped delegation via the SDK (createDelegation/subDelegate from the customer
  * root); this records it and binds it to the CURRENT subject epoch.
  *
- * We never widen: authorizedResponses are taken as-is, and the layer (a) guard
- * plus the sink epoch check are what actually constrain a fire. Registration is
- * a record, not an authority grant - authority is the customer's signed delegation.
+ * We never widen: the named delegation must be a live delegation of this tenant that
+ * grants every authorized response scope, with the subject on its bound path and its
+ * acting agent's posture allowing each scope (playbookAuthorityProblem). The check and
+ * the insert share one IMMEDIATE transaction. Registration is a record, not an
+ * authority grant, and it does not waive the high-risk guard (guard-waiver.ts).
+ * Throws PlaybookAuthorityError when the responses or the authority do not hold.
  */
 export function registerPlaybook(opts: {
   tenantId: string
@@ -188,45 +288,55 @@ export function registerPlaybook(opts: {
   subjectId: string
   /** TTL in hours; the playbook is inert after this even with no epoch bump. */
   ttlHours: number
+  /** The SDK-backed scope matcher, used to check the delegation grants every response scope. */
+  scopeAuthorizes: ScopeAuthorizes
 }): SignedPlaybook {
-  const db = getDB()
-  const playbookId = randomUUID()
-  const createdAt = new Date().toISOString()
-  const expiresAt = new Date(Date.now() + opts.ttlHours * 3600_000).toISOString()
-
-  // Bind to the CURRENT epoch of the customer subject. The kill is a future
-  // epoch bump making this signed epoch stale at the sink.
-  const signedEpoch = getCurrentEpochSeam(opts.tenantId, opts.subjectKind, opts.subjectId)
-
-  const unsigned = {
-    playbookId,
-    tenantId: opts.tenantId,
-    name: opts.name,
-    trigger: opts.trigger,
-    authorizedResponses: opts.authorizedResponses,
-    delegationId: opts.delegationId,
-    subjectKind: opts.subjectKind,
-    subjectId: opts.subjectId,
-    signedEpoch,
-    expiresAt,
-    createdAt,
+  if (!validResponses(opts.authorizedResponses)) {
+    throw new PlaybookAuthorityError('playbook_responses_invalid',
+      'authorized_responses must be a non-empty array of { responseId, action, scope } with non-empty strings')
   }
-  // Gateway record signature is for AUDIT of the registry row only. It is NOT the
-  // authority: authority is the customer-signed delegation (opts.delegationId).
-  const recordSignature = getGatewayIdentity().sign(unsigned)
+  const db = getDB()
+  return db.transaction((): SignedPlaybook => {
+    const problem = playbookAuthorityProblem(opts.tenantId, opts, opts.authorizedResponses.map(r => r.scope), opts.scopeAuthorizes)
+    if (problem) throw new PlaybookAuthorityError(problem.code, problem.reason)
+    const playbookId = randomUUID()
+    const createdAt = new Date().toISOString()
+    const expiresAt = new Date(Date.now() + opts.ttlHours * 3600_000).toISOString()
 
-  db.prepare(`
-    INSERT INTO gc2_playbooks
-      (playbook_id, tenant_id, name, trigger, authorized_responses, delegation_id,
-       subject_kind, subject_id, signed_epoch, expires_at, record_signature, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', ?)
-  `).run(
-    playbookId, opts.tenantId, opts.name, opts.trigger,
-    JSON.stringify(opts.authorizedResponses), opts.delegationId,
-    opts.subjectKind, opts.subjectId, signedEpoch, expiresAt, recordSignature, createdAt,
-  )
+    // Bind to the CURRENT epoch of the customer subject. The kill is a future
+    // epoch bump making this signed epoch stale at the sink.
+    const signedEpoch = getCurrentEpochSeam(opts.tenantId, opts.subjectKind, opts.subjectId)
 
-  return { ...unsigned, recordSignature, status: 'live' }
+    const unsigned = {
+      playbookId,
+      tenantId: opts.tenantId,
+      name: opts.name,
+      trigger: opts.trigger,
+      authorizedResponses: opts.authorizedResponses,
+      delegationId: opts.delegationId,
+      subjectKind: opts.subjectKind,
+      subjectId: opts.subjectId,
+      signedEpoch,
+      expiresAt,
+      createdAt,
+    }
+    // Gateway record signature is for AUDIT of the registry row only. It is NOT the
+    // authority: authority is the customer-signed delegation (opts.delegationId).
+    const recordSignature = getGatewayIdentity().sign(unsigned)
+
+    db.prepare(`
+      INSERT INTO gc2_playbooks
+        (playbook_id, tenant_id, name, trigger, authorized_responses, delegation_id,
+         subject_kind, subject_id, signed_epoch, expires_at, record_signature, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live', ?)
+    `).run(
+      playbookId, opts.tenantId, opts.name, opts.trigger,
+      JSON.stringify(opts.authorizedResponses), opts.delegationId,
+      opts.subjectKind, opts.subjectId, signedEpoch, expiresAt, recordSignature, createdAt,
+    )
+
+    return { ...unsigned, recordSignature, status: 'live' }
+  }).immediate()
 }
 
 function rowToPlaybook(row: any): SignedPlaybook {
@@ -260,7 +370,11 @@ export function isPlaybookLive(pb: SignedPlaybook, now: number = Date.now()): {
   live: boolean
   reason: string
 } {
-  if (Date.parse(pb.expiresAt) <= now) {
+  const expiresAt = Date.parse(pb.expiresAt)
+  if (!Number.isFinite(expiresAt)) {
+    return { live: false, reason: 'playbook expiry unreadable' }
+  }
+  if (expiresAt <= now) {
     return { live: false, reason: 'playbook expired (past TTL)' }
   }
   // Sink-style epoch check via the B2 seam. A stale signed epoch means the
@@ -278,10 +392,11 @@ export function isPlaybookLive(pb: SignedPlaybook, now: number = Date.now()): {
 }
 
 /**
- * Find a LIVE playbook that authorizes the given (trigger, scope). Returns the
- * playbook and the matching response, or null. This is what layer (a) uses to
- * resolve `coveredBySignedPlaybook` for a high-risk scope, and what fireResponse
- * uses to authorize a fire. Bounded scan over the tenant's live playbooks.
+ * Find a live registry entry for the given (trigger, scope). Returns the oldest
+ * readable live playbook with a response for that scope, or null. A registry
+ * lookup only: it does not check the delegated authority the playbook names and
+ * is not an authorization decision. fireResponse makes that decision, and no
+ * registry entry waives the high-risk guard (guard-waiver.ts).
  */
 export function findAuthorizingPlaybook(
   tenantId: string,
@@ -289,24 +404,45 @@ export function findAuthorizingPlaybook(
   scope: string,
   now: number = Date.now(),
 ): { playbook: SignedPlaybook; response: PlaybookResponse } | null {
+  return livePlaybooksFor(tenantId, trigger, scope, now)[0] ?? null
+}
+
+// Every live registry entry for (trigger, scope), oldest first. Registry facts only: the
+// authority each one names is checked separately by playbookAuthorityProblem.
+function livePlaybooksFor(
+  tenantId: string,
+  trigger: string,
+  scope: string,
+  now: number,
+): Array<{ playbook: SignedPlaybook; response: PlaybookResponse }> {
   const db = getDB()
   const rows = db.prepare(
-    `SELECT * FROM gc2_playbooks WHERE tenant_id = ? AND trigger = ? AND status = 'live'`,
+    `SELECT * FROM gc2_playbooks WHERE tenant_id = ? AND trigger = ? AND status = 'live' ORDER BY created_at ASC, playbook_id ASC`,
   ).all(tenantId, trigger) as any[]
+  const out: Array<{ playbook: SignedPlaybook; response: PlaybookResponse }> = []
   for (const row of rows) {
-    const pb = rowToPlaybook(row)
-    if (!isPlaybookLive(pb, now).live) continue
-    for (const resp of pb.authorizedResponses) {
-      if (resp.scope === scope) return { playbook: pb, response: resp }
-    }
+    const pb = readablePlaybook(row)
+    if (!pb || !isPlaybookLive(pb, now).live) continue
+    const resp = pb.authorizedResponses.find(r => r.scope === scope)
+    if (resp) out.push({ playbook: pb, response: resp })
   }
-  return null
+  return out
+}
+
+// A stored row as a playbook, or null when it cannot be read: its responses do not parse or do not
+// have the shape registration requires. Checked before any response is searched, so one unreadable
+// row never stops the others from being considered.
+function readablePlaybook(row: any): SignedPlaybook | null {
+  let pb: SignedPlaybook
+  try { pb = rowToPlaybook(row) } catch { return null }
+  return validResponses(pb.authorizedResponses) ? pb : null
 }
 
 /**
  * Does ANY live playbook cover this scope for this tenant, under any trigger?
- * Used by the pre-flight guard to set `coveredBySignedPlaybook`. A high-risk
- * scope with no covering live playbook is blocked by the guard. Pure read.
+ * A registry fact only. It is not a guard waiver: the pre-flight guard resolves
+ * `coveredBySignedPlaybook` through playbookWaivesHighRiskGuard (guard-waiver.ts),
+ * which no registry entry satisfies in this release. Pure read.
  */
 export function scopeCoveredByLivePlaybook(
   tenantId: string,
@@ -318,8 +454,8 @@ export function scopeCoveredByLivePlaybook(
     `SELECT * FROM gc2_playbooks WHERE tenant_id = ? AND status = 'live'`,
   ).all(tenantId) as any[]
   for (const row of rows) {
-    const pb = rowToPlaybook(row)
-    if (!isPlaybookLive(pb, now).live) continue
+    const pb = readablePlaybook(row)
+    if (!pb || !isPlaybookLive(pb, now).live) continue
     for (const resp of pb.authorizedResponses) {
       if (resp.scope === scope) return true
     }
@@ -351,61 +487,96 @@ export function fireResponse(opts: {
   responseScope: string
   triggerPayload: unknown
   now?: number
-}): { fired: boolean; reason: string; record?: PlaybookFireRecord } {
-  const now = opts.now ?? Date.now()
-  const match = findAuthorizingPlaybook(opts.tenantId, opts.trigger, opts.responseScope, now)
-  if (!match) {
-    return {
-      fired: false,
-      reason:
-        'no live signed playbook authorizes this (trigger, scope). ' +
-        'No free-form incident response exists outside a signed playbook.',
-    }
-  }
-  const { playbook, response } = match
-
-  // Stamp the ephemeral token at the playbook's signed epoch and confirm the
-  // sink would honor it RIGHT NOW (it will, since findAuthorizingPlaybook already
-  // filtered to live; we re-check to record the sink verdict in the fire row).
-  const stampedEpoch = playbook.signedEpoch
-  const sinkGuard = tokenEpochGuardSeam({
-    tenantId: playbook.tenantId,
-    subjectKind: playbook.subjectKind,
-    subjectId: playbook.subjectId,
-    epoch: stampedEpoch,
-  })
-
+  /** The SDK-backed scope matcher, used to recheck the delegation grants every response scope. */
+  scopeAuthorizes: ScopeAuthorizes
+}): { fired: boolean; reason: string; code?: string; record?: PlaybookFireRecord } {
   const db = getDB()
-  const fireId = randomUUID()
-  const firedAt = new Date(now).toISOString()
   const triggerDigest = createHash('sha256')
     .update(JSON.stringify(opts.triggerPayload ?? null))
     .digest('hex')
 
-  const record: PlaybookFireRecord = {
-    fireId,
-    tenantId: playbook.tenantId,
-    playbookId: playbook.playbookId,
-    responseId: response.responseId,
-    triggerDigest,
-    stampedEpoch,
-    sinkAllowedAtFire: sinkGuard.allowed,
-    reviewState: 'pending_review',
-    firedAt,
-    reviewedAt: null,
-    reviewedBy: null,
+  // The playbook is selected, the authority it names is rechecked and the fire is recorded in one
+  // IMMEDIATE transaction, so a revocation, suspension, restriction or kill that commits first is
+  // part of the decision. The clock is read under the write lock, so a playbook whose TTL passes
+  // while the fire waits for the lock does not fire. Every candidate is checked as it stands now,
+  // with the same checks registration applies to all its responses, including playbooks stored
+  // before registration checked anything.
+  type FireOutcome =
+    | { fired: false; reason: string; code?: string }
+    | { fired: true; record: PlaybookFireRecord; playbook: SignedPlaybook; response: PlaybookResponse }
+  const outcome = db.transaction((): FireOutcome => {
+    const now = opts.now ?? Date.now()
+    const candidates = livePlaybooksFor(opts.tenantId, opts.trigger, opts.responseScope, now)
+    if (candidates.length === 0) {
+      return {
+        fired: false,
+        reason:
+          'no live signed playbook authorizes this (trigger, scope). ' +
+          'No free-form incident response exists outside a signed playbook.',
+      }
+    }
+    let firstProblem: { code: string; reason: string } | null = null
+    let match: { playbook: SignedPlaybook; response: PlaybookResponse } | null = null
+    for (const candidate of candidates) {
+      // Candidates are readable by construction (readablePlaybook), so every stored scope is a string.
+      const stored = candidate.playbook.authorizedResponses
+      const problem = playbookAuthorityProblem(opts.tenantId, candidate.playbook, stored.map(r => r.scope), opts.scopeAuthorizes)
+      if (!problem) { match = candidate; break }
+      if (!firstProblem) firstProblem = problem
+    }
+    if (!match) {
+      return {
+        fired: false,
+        code: firstProblem!.code,
+        reason: `no live playbook for this (trigger, scope) has valid delegated authority: ${firstProblem!.reason}`,
+      }
+    }
+    const { playbook, response } = match
+
+    // Stamp the ephemeral token at the playbook's signed epoch and confirm the
+    // sink would honor it RIGHT NOW (it will, since the candidates are already
+    // filtered to live; we re-check to record the sink verdict in the fire row).
+    const stampedEpoch = playbook.signedEpoch
+    const sinkGuard = tokenEpochGuardSeam({
+      tenantId: playbook.tenantId,
+      subjectKind: playbook.subjectKind,
+      subjectId: playbook.subjectId,
+      epoch: stampedEpoch,
+    })
+
+    const fireId = randomUUID()
+    const firedAt = new Date(now).toISOString()
+
+    const record: PlaybookFireRecord = {
+      fireId,
+      tenantId: playbook.tenantId,
+      playbookId: playbook.playbookId,
+      responseId: response.responseId,
+      triggerDigest,
+      stampedEpoch,
+      sinkAllowedAtFire: sinkGuard.allowed,
+      reviewState: 'pending_review',
+      firedAt,
+      reviewedAt: null,
+      reviewedBy: null,
+    }
+
+    db.prepare(`
+      INSERT INTO gc2_playbook_fires
+        (fire_id, tenant_id, playbook_id, response_id, trigger_digest, stamped_epoch,
+         sink_allowed_at_fire, review_state, fired_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
+    `).run(
+      fireId, playbook.tenantId, playbook.playbookId, response.responseId,
+      triggerDigest, stampedEpoch, sinkGuard.allowed ? 1 : 0, firedAt,
+    )
+    return { fired: true, record, playbook, response }
+  }).immediate()
+
+  if (outcome.fired === false) {
+    return { fired: false, reason: outcome.reason, ...(outcome.code ? { code: outcome.code } : {}) }
   }
-
-  db.prepare(`
-    INSERT INTO gc2_playbook_fires
-      (fire_id, tenant_id, playbook_id, response_id, trigger_digest, stamped_epoch,
-       sink_allowed_at_fire, review_state, fired_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
-  `).run(
-    fireId, playbook.tenantId, playbook.playbookId, response.responseId,
-    triggerDigest, stampedEpoch, sinkGuard.allowed ? 1 : 0, firedAt,
-  )
-
+  const { record, playbook, response } = outcome
   try {
     getEventBus().emit(playbook.tenantId, {
       type: 'playbook_triggered',
@@ -414,8 +585,8 @@ export function fireResponse(opts: {
         response_id: response.responseId,
         action: response.action,
         scope: response.scope,
-        stamped_epoch: stampedEpoch,
-        sink_allowed: sinkGuard.allowed,
+        stamped_epoch: record.stampedEpoch,
+        sink_allowed: record.sinkAllowedAtFire,
         review_state: 'pending_review',
       },
     })

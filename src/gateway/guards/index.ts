@@ -115,8 +115,9 @@ const COMPILED_GUARDS: readonly CompiledGuard[] = Object.freeze([
           verdict: 'block',
           code: 'guard_high_risk_unsigned',
           reason:
-            'High-risk action has no signed, live playbook covering it. ' +
-            'Pre-sign a scoped, epoch-bound playbook to authorize it.',
+            'High-risk action has no verified playbook waiver. Registered playbooks ' +
+            'do not waive this guard in this release, because the gateway cannot verify ' +
+            'that the customer approved the waiver.',
           guard: 'high_risk_requires_signed_playbook',
         }
       }

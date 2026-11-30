@@ -26,6 +26,7 @@
 import { createHash } from 'node:crypto'
 import { canonicalizeJCS, verify as edVerify } from 'agent-passport-system'
 import type { ApprovalRequestRow } from './store.js'
+import { isAdmissibleKeyMaterialHex } from '../ed25519-admissibility.js'
 
 export const APPROVAL_COMMITMENT_DOMAIN = 'APS-GW-APPROVAL-REQUEST-V1'
 export const APPROVER_EVIDENCE_DOMAIN = 'APS-GW-APPROVAL-EVIDENCE-V1'
@@ -83,6 +84,9 @@ export function verifyApproverSignature(
   registryPublicKeyHex: string,
 ): boolean {
   if (typeof signatureHex !== 'string' || signatureHex.length === 0) return false
+  // GHSA-72cm-hhw9-f66f: refuse small-order key or R before the pinned SDK verify. This also
+  // covers approver keys registered before the registration gate existed (re-checked on /decide).
+  if (!isAdmissibleKeyMaterialHex(registryPublicKeyHex, signatureHex)) return false
   try { return edVerify(commitment.message, signatureHex, registryPublicKeyHex) } catch { return false }
 }
 

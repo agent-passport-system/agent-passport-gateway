@@ -32,6 +32,7 @@ import {
 } from './wallet-ops.js'
 import { blockSignatureValid, commitAttempt, prepareOp, publishAttempt, type NanoNode, type Signer } from './nano-publish.js'
 import { advanceFrontier } from './wallet-frontier.js'
+import { placeWalletHoldForWallet } from './wallet-holds.js'
 import { parseRaw } from './nano-block.js'
 
 const ZERO64 = '0'.repeat(64)
@@ -155,7 +156,7 @@ export async function reconcileOp(
       sibling: other, confirmed: isConfirmed(theirs), balance_effect: effect, sibling_balance_raw: String(theirs.contents.balance),
       prev_balance_raw: again.prev_balance_raw, source: opts.source, at: claim.now,
     } })
-    db.prepare(`UPDATE agent_wallets SET status = 'frozen' WHERE id = ?`).run(again.wallet_id)
+    placeWalletHoldForWallet(db, again.wallet_id, 'incident', `incident:${again.id}`)
     if (again.delegation_id) {
       db.prepare(`INSERT OR IGNORE INTO chain_spend_holds (delegation_id, tenant_id, reason, created_at)
         VALUES (?, ?, ?, datetime('now'))`).run(again.delegation_id, again.tenant_id, `conflict_incident:${again.id}`)
@@ -380,7 +381,7 @@ export async function watchFinalized(db: Database.Database, node: NanoNode, now:
     db.transaction(() => {
       db.prepare(`UPDATE wallet_ops SET resolution = ?, updated_at = datetime('now') WHERE id = ? AND status = 'failed_final'`)
         .run(JSON.stringify({ ...res, contradicted: { at: now, source } }), row.id)
-      db.prepare(`UPDATE agent_wallets SET status = 'frozen' WHERE id = ?`).run(row.wallet_id)
+      placeWalletHoldForWallet(db, row.wallet_id, 'incident', `contradicted_final:${row.id}`)
       if (row.delegation_id) {
         db.prepare(`INSERT OR IGNORE INTO chain_spend_holds (delegation_id, tenant_id, reason, created_at)
           VALUES (?, ?, ?, datetime('now'))`).run(row.delegation_id, row.tenant_id, `contradicted_final:${row.id}`)

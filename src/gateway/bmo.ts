@@ -11,8 +11,14 @@ import { Router } from 'express'
 import { randomUUID, createHash } from 'node:crypto'
 import { getDB } from '../db/schema.js'
 import type { Tenant } from '../auth/api-keys.js'
+import { actingAgentPostureDenial, checkBoundAuthorityChain } from './enforce.js'
 
 export const bmoRouter = Router()
+
+// The concrete operation scopes a BMO store exercises. A restriction on either one stops the store,
+// whichever grant token (*, bmo:*, data:*, bmo:write, data:retention) authorized it, so an
+// alternative authorization path cannot route around an intended restriction.
+const BMO_OPERATION_SCOPES = ['bmo:write', 'data:retention'] as const
 
 // ── POST /bmo ───────────────────────────────────────────────
 // Store a Behavioral Memory Object.
@@ -49,40 +55,64 @@ bmoRouter.post('/bmo', (req: any, res) => {
       return res.status(400).json({ error: 'confidence must be between 0 and 1' })
     }
 
-    // Check that the issuer has an active delegation with retention_permitted scope
-    // The scope field is comma-separated; we check for 'bmo:write' or 'data:retention' or '*'
-    const delegation = db.prepare(`
-      SELECT id, scope FROM delegations
-      WHERE tenant_id = ? AND child_agent_id = ? AND status = 'active'
-      ORDER BY created_at DESC LIMIT 1
-    `).get(tenant.id, issuer_id) as any
-
-    if (!delegation) {
-      return res.status(403).json({
-        error: `Issuer "${issuer_id}" has no active delegation`,
-        hint: 'The issuing agent must have a delegation with bmo:write or data:retention scope',
-      })
-    }
-
-    const scopes = (delegation.scope || '').split(',').map((s: string) => s.trim())
-    const retentionPermitted = scopes.some((s: string) =>
-      s === '*' || s === 'bmo:write' || s === 'data:retention' ||
-      s === 'bmo:*' || s === 'data:*'
-    )
-    if (!retentionPermitted) {
-      return res.status(403).json({
-        error: `Delegation for "${issuer_id}" does not grant retention rights`,
-        required_scope: 'bmo:write or data:retention',
-        actual_scope: scopes,
-      })
-    }
-
     const id = randomUUID()
     const relEntities = Array.isArray(relational_entities)
       ? JSON.stringify(relational_entities)
       : (relational_entities || '[]')
 
-    db.prepare(`
+    // Storing a BMO exercises the issuer's current retention authority. The issuer row, its posture,
+    // its newest active inbound delegation, that delegation's grant and its bound chain are all read
+    // in the same IMMEDIATE transaction that stores the object, so a suspension, restriction,
+    // revocation or grantor change that commits first is part of the decision.
+    const outcome = db.transaction((): { status: number; body: Record<string, unknown> } => {
+      const issuer = db.prepare(`SELECT status, restricted_scopes FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+        .get(tenant.id, issuer_id) as any
+      if (!issuer) {
+        return { status: 403, body: { error: `Issuer "${issuer_id}" is not a registered agent in this tenant`, code: 'issuer_not_found' } }
+      }
+      for (const operationScope of BMO_OPERATION_SCOPES) {
+        const denial = actingAgentPostureDenial(issuer, operationScope)
+        if (denial) {
+          return { status: 403, body: { error: `Issuer "${issuer_id}" cannot store a BMO: ${denial.reason}`, code: denial.code } }
+        }
+      }
+
+      // The scope field is comma-separated; we check for 'bmo:write' or 'data:retention' or '*'
+      const delegation = db.prepare(`
+        SELECT id, scope FROM delegations
+        WHERE tenant_id = ? AND child_agent_id = ? AND status = 'active'
+        ORDER BY created_at DESC LIMIT 1
+      `).get(tenant.id, issuer_id) as any
+
+      if (!delegation) {
+        return { status: 403, body: {
+          error: `Issuer "${issuer_id}" has no active delegation`,
+          hint: 'The issuing agent must have a delegation with bmo:write or data:retention scope',
+        } }
+      }
+
+      const scopes = (delegation.scope || '').split(',').map((s: string) => s.trim())
+      const retentionPermitted = scopes.some((s: string) =>
+        s === '*' || s === 'bmo:write' || s === 'data:retention' ||
+        s === 'bmo:*' || s === 'data:*'
+      )
+      if (!retentionPermitted) {
+        return { status: 403, body: {
+          error: `Delegation for "${issuer_id}" does not grant retention rights`,
+          required_scope: 'bmo:write or data:retention',
+          actual_scope: scopes,
+        } }
+      }
+
+      const chain = checkBoundAuthorityChain(db, tenant.id, delegation.id)
+      if (!chain.ok) {
+        return { status: 403, body: {
+          error: `Delegation authority chain for "${issuer_id}" is invalid`,
+          code: 'authority_chain_invalid', chain_code: chain.code, hop: chain.hop,
+        } }
+      }
+
+      db.prepare(`
       INSERT INTO behavioral_memory_objects (
         id, tenant_id, principal_id, issuer_id, pattern_category, pattern_description,
         confidence, observation_count, observation_window_start, observation_window_end,
@@ -90,21 +120,24 @@ bmoRouter.post('/bmo', (req: any, res) => {
         portable, issuer_signature
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, tenant.id, principal_id, issuer_id, pattern_category, pattern_description,
-      conf, observation_count || 1,
-      observation_window_start, observation_window_end,
-      derivation_source, retention_ttl || null, expires_at || null,
-      relEntities, portable ? 1 : 0, issuer_signature,
-    )
+        id, tenant.id, principal_id, issuer_id, pattern_category, pattern_description,
+        conf, observation_count || 1,
+        observation_window_start, observation_window_end,
+        derivation_source, retention_ttl || null, expires_at || null,
+        relEntities, portable ? 1 : 0, issuer_signature,
+      )
 
-    return res.status(201).json({
-      bmo_id: id,
-      principal_id,
-      issuer_id,
-      pattern_category,
-      delegation_id: delegation.id,
-      stored: true,
-    })
+      return { status: 201, body: {
+        bmo_id: id,
+        principal_id,
+        issuer_id,
+        pattern_category,
+        delegation_id: delegation.id,
+        stored: true,
+      } }
+    }).immediate()
+
+    return res.status(outcome.status).json(outcome.body)
   } catch (e: any) {
     if (e.message?.includes('UNIQUE')) {
       return res.status(409).json({ error: 'Duplicate BMO' })

@@ -223,9 +223,17 @@ walletRouter.post('/wallets/:agentId/unfreeze', (req: any, res) => {
   const tenant: Tenant = req.tenant
   try {
     const ws = getWalletService()
-    const unfrozen = ws.unfreezeWallet(tenant.id, req.params.agentId)
-    if (!unfrozen) {
+    const { result, holds } = ws.unfreezeWallet(tenant.id, req.params.agentId)
+    if (result === 'not_frozen') {
       return res.status(404).json({ error: 'No frozen wallet found for this agent' })
+    }
+    if (result === 'still_held') {
+      // The operator hold is lifted. Each remaining hold is lifted only by its own path: a panic
+      // freeze by its restore thaw, a revocation never.
+      return res.status(409).json({ error: 'The wallet stays frozen: other holds remain.', code: 'wallet_still_held', holds })
+    }
+    if (result === 'agent_not_eligible') {
+      return res.status(409).json({ error: 'The wallet stays frozen: its agent is revoked or frozen.', code: 'agent_not_eligible', holds })
     }
     res.json({ agent_id: req.params.agentId, status: 'active' })
   } catch (e: any) {

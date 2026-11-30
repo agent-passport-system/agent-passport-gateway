@@ -10,10 +10,17 @@
  *    by bumping the agent epoch (every live token at the prior epoch is then
  *    stale at the sink) and freezing the agent record + wallet.
  *
- *  - Multi-sig thaw / destroy: restoring authority or permanently destroying a
- *    root identity requires a quorum of distinct admin signatures. A single
- *    signer cannot thaw. The thaw is a state machine modeled on the existing
- *    key_rotations lifecycle (proposed -> collecting -> complete).
+ *  - Quorum thaw / destroy: restoring authority, or resolving a permanent
+ *    revocation, requires approvals from a quorum of distinct signer names. A
+ *    single name cannot thaw. The thaw is a state machine modeled on the
+ *    existing key_rotations lifecycle (proposed -> collecting -> complete).
+ *
+ * Who approved: each approval records a signer name supplied by the caller,
+ * signed by the gateway's own key. That signature attests that the gateway
+ * recorded the approval. It is not the administrator's signature, so the
+ * quorum is only as independent as the caller's authentication of each signer.
+ * No route in this gateway calls these functions. A caller that exposes them
+ * must authenticate every signer as a distinct authorized administrator first.
  *
  * Thin-gateway note: the freeze acts by bumping the epoch (the source of truth
  * the sink reads) and flipping the agent/wallet status. The gateway is not the
@@ -31,7 +38,8 @@ import { randomUUID } from 'node:crypto'
 import { getDB } from '../../db/schema.js'
 import { getGatewayIdentity } from '../identity.js'
 import { removeAgent } from '../wallet-reverse-index.js'
-import { bumpEpoch } from './epochs.js'
+import { bumpEpochInTransaction } from './epochs.js'
+import { placeWalletHold, releaseWalletHolds, settleWalletStatus } from '../../payment-rails/wallet-holds.js'
 import { emitRevocationEvent } from './sinks.js'
 
 export type FreezeMode = 'read_only' | 'zero_authority'
@@ -63,6 +71,11 @@ export interface ThawProposal {
   approvals: ThawApproval[]
   createdAt: string
   completedAt?: string
+  /**
+   * The agent's newest active freeze when the proposal was made. A restore resolves that freeze and
+   * the earlier freezes it supersedes, and refuses while a newer freeze is active.
+   */
+  freezeId?: string
 }
 
 export interface ThawApproval {
@@ -117,6 +130,13 @@ export function initFreezeTables(): void {
       UNIQUE(thaw_id, signer)
     );
   `)
+  // A thaw proposal names the freeze it resolves. Added to existing databases here, and checked
+  // afterwards rather than assumed, so a failed migration stops startup instead of leaving every
+  // restore unbound.
+  const thawColumns = (db.prepare(`PRAGMA table_info(agent_thaws)`).all() as any[]).map(c => c.name)
+  if (!thawColumns.includes('freeze_id')) db.exec(`ALTER TABLE agent_thaws ADD COLUMN freeze_id TEXT`)
+  const after = (db.prepare(`PRAGMA table_info(agent_thaws)`).all() as any[]).map(c => c.name)
+  if (!after.includes('freeze_id')) throw new Error('agent_thaws.freeze_id migration failed')
 }
 
 /**
@@ -137,55 +157,64 @@ export function panicFreeze(opts: {
   if (!frozenBy) throw new Error('panicFreeze requires an authenticated frozenBy actor')
 
   const db = getDB()
-
-  // Bump the agent epoch FIRST: this is the propagation primitive. Every token
-  // minted at the prior epoch is now stale at the sink.
-  const bump = bumpEpoch(tenantId, 'agent', agentId, { reason: `panic_freeze: ${reason}`, bumpedBy: frozenBy })
-
-  // Flip agent status. zero_authority -> revoked; read_only -> frozen.
-  // R4-3 CROSS-POINT: 'revoked' and 'frozen' are part of the agents.status domain pinned by the
-  // check_agents_status_insert/update trigger in src/db/schema.ts. Changing these values requires
-  // updating that trigger too (and the posture route enum in enforce.ts).
-  const newStatus = mode === 'zero_authority' ? 'revoked' : 'frozen'
-  db.prepare(`UPDATE agents SET status = ? WHERE tenant_id = ? AND agent_id = ?`)
-    .run(newStatus, tenantId, agentId)
-
-  // Freeze the wallet so no new value leaves, and drop the agent from the
-  // wallet reverse index (route through the shared helper rather than touching
-  // the index map directly).
-  db.prepare(`UPDATE agent_wallets SET status = 'frozen' WHERE tenant_id = ? AND agent_id = ? AND status = 'active'`)
-    .run(tenantId, agentId)
-  removeAgent(tenantId, agentId)
-
   const freezeId = randomUUID()
   const frozenAt = new Date().toISOString()
-  const unsigned = {
-    type: 'panic_freeze' as const,
-    freezeId,
-    tenantId,
-    agentId,
-    mode,
-    frozenBy,
-    reason,
-    epochAfterFreeze: bump.newEpoch,
-    frozenAt,
-  }
-  const signature = getGatewayIdentity().sign(unsigned)
 
-  db.prepare(
-    `INSERT INTO agent_freezes
-       (freeze_id, tenant_id, agent_id, mode, frozen_by, reason, epoch_after_freeze, record_signature, active, frozen_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-  ).run(freezeId, tenantId, agentId, mode, frozenBy, reason, bump.newEpoch, signature, frozenAt)
+  // Every database write of the freeze shares one IMMEDIATE transaction: the epoch bump (the
+  // propagation primitive, every token minted at the prior epoch is stale at the sink), the agent
+  // status, the wallet hold and the signed freeze record. A failure leaves none of them. The events
+  // and the in-memory wallet index change only after the commit.
+  const { record, bump } = db.transaction(() => {
+    const bump = bumpEpochInTransaction(tenantId, 'agent', agentId, { reason: `panic_freeze: ${reason}`, bumpedBy: frozenBy })
 
+    // Flip agent status. zero_authority -> revoked; read_only -> frozen.
+    // R4-3 CROSS-POINT: 'revoked' and 'frozen' are part of the agents.status domain pinned by the
+    // check_agents_status_insert/update trigger in src/db/schema.ts. Changing these values requires
+    // updating that trigger too (and the posture route enum in enforce.ts).
+    // Revocation is terminal for the agent: a freeze never moves a revoked agent to frozen, which a
+    // later restore could then lift. The epoch bump, wallet hold and freeze record still apply.
+    const newStatus = mode === 'zero_authority' ? 'revoked' : 'frozen'
+    db.prepare(`UPDATE agents SET status = ? WHERE tenant_id = ? AND agent_id = ? AND status <> 'revoked'`)
+      .run(newStatus, tenantId, agentId)
+
+    // Freeze the wallet so no new value leaves, with a hold that names this freeze. Only the restore
+    // that resolves this freeze lifts it, and lifting it lifts no other hold. A zero_authority freeze
+    // revokes the agent, so it also places the terminal revocation hold.
+    placeWalletHold(db, { tenantId, agentId, kind: 'panic_freeze', sourceId: freezeId, reason })
+    if (mode === 'zero_authority') placeWalletHold(db, { tenantId, agentId, kind: 'revocation', reason: `panic_freeze ${freezeId}` })
+
+    const unsigned = {
+      type: 'panic_freeze' as const,
+      freezeId,
+      tenantId,
+      agentId,
+      mode,
+      frozenBy,
+      reason,
+      epochAfterFreeze: bump.record.newEpoch,
+      frozenAt,
+    }
+    const signature = getGatewayIdentity().sign(unsigned)
+    db.prepare(
+      `INSERT INTO agent_freezes
+         (freeze_id, tenant_id, agent_id, mode, frozen_by, reason, epoch_after_freeze, record_signature, active, frozen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+    ).run(freezeId, tenantId, agentId, mode, frozenBy, reason, bump.record.newEpoch, signature, frozenAt)
+    return { record: { ...unsigned, signature } as FreezeRecord, bump }
+  }).immediate()
+
+  // After the commit only: drop the agent from the wallet reverse index (through the shared helper
+  // rather than the index map), then publish the epoch bump and the freeze.
+  removeAgent(tenantId, agentId)
+  bump.publish()
   emitRevocationEvent(
     tenantId,
     'panic_freeze',
-    { freezeId, agentId, mode, frozenBy, reason, epochAfterFreeze: bump.newEpoch },
+    { freezeId, agentId, mode, frozenBy, reason, epochAfterFreeze: record.epochAfterFreeze },
     agentId,
   )
 
-  return { ...unsigned, signature }
+  return record
 }
 
 /** Is the agent currently under an active freeze? */
@@ -202,6 +231,11 @@ export function isFrozen(tenantId: string, agentId: string): boolean {
  * state with a required quorum. The proposer's own approval is NOT auto-added;
  * approvals (including the proposer's, if they choose) are collected via
  * addThawApproval. A quorum of distinct signers is required to complete.
+ *
+ * The proposal is bound to the agent's newest active freeze. A restore needs one.
+ * It resolves that freeze and the earlier freezes it supersedes, never a later
+ * one, so approvals collected for an earlier freeze never lift a freeze set
+ * afterwards. A destroy resolves an existing revocation and needs no freeze.
  */
 export function proposeThaw(opts: {
   tenantId: string
@@ -222,20 +256,24 @@ export function proposeThaw(opts: {
   if (!proposedBy) throw new Error('proposeThaw requires an authenticated proposedBy actor')
 
   const db = getDB()
+  const freeze = newestActiveFreeze(tenantId, agentId)
+  if (kind === 'restore' && !freeze) throw new Error(`proposeThaw: agent ${agentId} has no active freeze to restore`)
   const thawId = randomUUID()
   db.prepare(
-    `INSERT INTO agent_thaws (thaw_id, tenant_id, agent_id, kind, required_quorum, proposed_by, reason, state)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'proposed')`,
-  ).run(thawId, tenantId, agentId, kind, requiredQuorum, proposedBy, reason)
+    `INSERT INTO agent_thaws (thaw_id, tenant_id, agent_id, kind, required_quorum, proposed_by, reason, state, freeze_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'proposed', ?)`,
+  ).run(thawId, tenantId, agentId, kind, requiredQuorum, proposedBy, reason, freeze ? freeze.freeze_id : null)
 
   return getThaw(thawId)!
 }
 
 /**
- * Add one admin's approval signature to a thaw proposal. Distinct signers only
- * (a UNIQUE(thaw_id, signer) constraint rejects a duplicate signer, so one
- * admin cannot fill a quorum by signing twice). Does NOT complete the thaw; the
- * caller completes via finalizeThaw once quorum is reached.
+ * Record one approval of a thaw proposal under the given signer name. Distinct
+ * names only (a UNIQUE(thaw_id, signer) constraint ignores a repeated name, so
+ * one name cannot fill a quorum twice). The stored signature is the gateway's,
+ * over the approval record. It does not establish who the signer is: the caller
+ * must have authenticated the signer as an authorized administrator. Does NOT
+ * complete the thaw; the caller completes via finalizeThaw once quorum is reached.
  */
 export function addThawApproval(opts: {
   thawId: string
@@ -287,13 +325,25 @@ export function addThawApproval(opts: {
  * a 'destroy' (terminal, irreversible), and approvals are distinct.
  *
  *  - kind 'restore': bumps the agent epoch (new live epoch for fresh tokens),
- *    sets the agent status back to active, reactivates the wallet, marks the
- *    active freeze rows thawed.
- *  - kind 'destroy': bumps the epoch and leaves the agent revoked permanently;
- *    the active freeze rows are marked thawed (resolved) but status stays
- *    revoked. Destruction is terminal.
+ *    sets the agent status back to active and marks the bound freeze and the
+ *    earlier freezes it supersedes resolved. It releases those freezes' wallet
+ *    holds and no other (wallet-holds.ts), so an operator hold stays.
+ *  - kind 'destroy': resolves an existing permanent revocation. The agent must
+ *    already be revoked when the destroy commits. It bumps the epoch, marks the
+ *    active freeze rows resolved and leaves the agent revoked. It never revokes
+ *    by itself.
  *
  * Throws if quorum is not yet reached, so a single-signer call cannot thaw.
+ *
+ * The whole decision is made inside one IMMEDIATE transaction: the proposal and
+ * its state, the approval count, the freeze it is bound to, the agent's status,
+ * the epoch bump and every write. A restore resolves the freeze it was proposed
+ * for and the earlier ones it supersedes, only while that freeze is active and no
+ * newer freeze is. Freezes are ordered by epoch_after_freeze, the epoch each one
+ * set. It never lifts a revocation. A refusal throws and the transaction rolls
+ * back, so it changes nothing, and events are published only after the commit.
+ * Finalizing a completed thaw again returns it without a second epoch bump,
+ * write or event.
  */
 export function finalizeThaw(opts: {
   thawId: string
@@ -301,50 +351,103 @@ export function finalizeThaw(opts: {
 }): ThawProposal {
   const { thawId, finalizedBy } = opts
   const db = getDB()
-  const thaw = getThaw(thawId)
-  if (!thaw) throw new Error(`thaw ${thawId} not found`)
-  if (thaw.state === 'complete') return thaw
-  if (thaw.state === 'rejected') throw new Error(`thaw ${thawId} was rejected`)
+  const completedAt = new Date().toISOString()
+  const outcome = db.transaction((): { completedNow: false } | {
+    completedNow: true; thaw: ThawProposal; approvals: number; newEpoch: number; publishBump: () => void
+  } => {
+    const thaw = getThaw(thawId)
+    if (!thaw) throw new Error(`thaw ${thawId} not found`)
+    if (thaw.state === 'complete') return { completedNow: false }
+    if (thaw.state === 'rejected') throw new Error(`thaw ${thawId} was rejected`)
 
-  const approvals = countApprovals(thawId)
-  if (approvals < thaw.requiredQuorum) {
-    throw new Error(
-      `thaw quorum not reached: ${approvals}/${thaw.requiredQuorum} distinct approvals`,
+    const approvals = countApprovals(thawId)
+    if (approvals < thaw.requiredQuorum) {
+      throw new Error(
+        `thaw quorum not reached: ${approvals}/${thaw.requiredQuorum} distinct approvals`,
+      )
+    }
+
+    if (thaw.kind === 'restore') {
+      if (!thaw.freezeId) {
+        throw new Error(`thaw ${thawId} cannot restore: it is not bound to a freeze, propose a new restore`)
+      }
+      const bound = db.prepare(
+        `SELECT epoch_after_freeze AS generation, active FROM agent_freezes WHERE freeze_id = ? AND tenant_id = ? AND agent_id = ?`,
+      ).get(thaw.freezeId, thaw.tenantId, thaw.agentId) as any
+      if (!bound || bound.active !== 1) {
+        throw new Error(`thaw ${thawId} cannot restore: the freeze it was proposed for is no longer active`)
+      }
+      // Any other active freeze at the same or a later epoch is newer. A tie refuses: it can only come
+      // from records not written by panicFreeze's single transaction, and refusing is the safe side.
+      const newer = db.prepare(
+        `SELECT 1 FROM agent_freezes WHERE tenant_id = ? AND agent_id = ? AND active = 1 AND freeze_id <> ? AND epoch_after_freeze >= ? LIMIT 1`,
+      ).get(thaw.tenantId, thaw.agentId, thaw.freezeId, bound.generation)
+      if (newer) {
+        throw new Error(`thaw ${thawId} cannot restore: a newer freeze is active, propose a restore for it`)
+      }
+      // A restore lifts a freeze. It never lifts a revocation: the agent must be frozen when the
+      // restore commits. A revoked agent stays revoked, whether /revoke, the IdP bridge or a
+      // zero_authority freeze revoked it.
+      const agent = db.prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+        .get(thaw.tenantId, thaw.agentId) as any
+      if (!agent || agent.status !== 'frozen') {
+        throw new Error(`thaw ${thawId} cannot restore: agent is ${agent ? agent.status : 'missing'}, only a frozen agent can be restored`)
+      }
+    } else {
+      // A destroy resolves an existing permanent revocation. It does not revoke by itself, so the
+      // agent must already be revoked when it commits.
+      const agent = db.prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+        .get(thaw.tenantId, thaw.agentId) as any
+      if (!agent || agent.status !== 'revoked') {
+        throw new Error(`thaw ${thawId} cannot destroy: agent is ${agent ? agent.status : 'missing'}, revoke it first`)
+      }
+    }
+    // The freezes this thaw resolves: the bound one and the earlier ones it supersedes for a restore
+    // (a newer one refused above), every active one for a destroy.
+    const resolved = (db.prepare(`SELECT freeze_id FROM agent_freezes WHERE tenant_id = ? AND agent_id = ? AND active = 1`)
+      .all(thaw.tenantId, thaw.agentId) as { freeze_id: string }[]).map(r => r.freeze_id)
+    const bump = bumpEpochInTransaction(thaw.tenantId, 'agent', thaw.agentId, {
+      reason: `multisig_thaw:${thaw.kind}`,
+      bumpedBy: finalizedBy,
+    })
+
+    if (thaw.kind === 'restore') {
+      db.prepare(`UPDATE agents SET status = 'active' WHERE tenant_id = ? AND agent_id = ? AND status = 'frozen'`)
+        .run(thaw.tenantId, thaw.agentId)
+    }
+    // Release the wallet holds of the freezes this thaw resolves, and no other hold. The wallet is
+    // active again only if no hold remains and the agent can hold an active wallet, so a destroy
+    // (agent revoked) leaves it frozen, and so does an operator hold.
+    releaseWalletHolds(db, { tenantId: thaw.tenantId, agentId: thaw.agentId, kinds: ['panic_freeze'], sourceIds: resolved })
+    if (thaw.kind === 'destroy') placeWalletHold(db, { tenantId: thaw.tenantId, agentId: thaw.agentId, kind: 'revocation', reason: `destroy ${thawId}` })
+    settleWalletStatus(db, thaw.tenantId, thaw.agentId)
+
+    const resolve = db.prepare(`UPDATE agent_freezes SET active = 0, thawed_at = ? WHERE freeze_id = ? AND active = 1`)
+    for (const freezeId of resolved) resolve.run(completedAt, freezeId)
+    const done = db.prepare(`UPDATE agent_thaws SET state = 'complete', completed_at = ? WHERE thaw_id = ? AND state IN ('proposed', 'collecting')`)
+      .run(completedAt, thawId)
+    if (done.changes !== 1) throw new Error(`thaw ${thawId} changed state while finalizing`)
+    return { completedNow: true, thaw, approvals, newEpoch: bump.record.newEpoch, publishBump: bump.publish }
+  }).immediate()
+
+  // After the commit only.
+  if (outcome.completedNow) {
+    const { thaw, approvals, newEpoch } = outcome
+    outcome.publishBump()
+    emitRevocationEvent(
+      thaw.tenantId,
+      'multisig_thaw',
+      {
+        thawId,
+        agentId: thaw.agentId,
+        kind: thaw.kind,
+        approvals,
+        requiredQuorum: thaw.requiredQuorum,
+        epochAfterThaw: newEpoch,
+      },
+      thaw.agentId,
     )
   }
-
-  const completedAt = new Date().toISOString()
-  const epochEvent = bumpEpoch(thaw.tenantId, 'agent', thaw.agentId, {
-    reason: `multisig_thaw:${thaw.kind}`,
-    bumpedBy: finalizedBy,
-  })
-
-  if (thaw.kind === 'restore') {
-    db.prepare(`UPDATE agents SET status = 'active' WHERE tenant_id = ? AND agent_id = ?`)
-      .run(thaw.tenantId, thaw.agentId)
-    db.prepare(`UPDATE agent_wallets SET status = 'active' WHERE tenant_id = ? AND agent_id = ? AND status = 'frozen'`)
-      .run(thaw.tenantId, thaw.agentId)
-  }
-  // 'destroy' leaves the agent revoked; the proposal completing is the record.
-
-  db.prepare(`UPDATE agent_freezes SET active = 0, thawed_at = ? WHERE tenant_id = ? AND agent_id = ? AND active = 1`)
-    .run(completedAt, thaw.tenantId, thaw.agentId)
-  db.prepare(`UPDATE agent_thaws SET state = 'complete', completed_at = ? WHERE thaw_id = ?`)
-    .run(completedAt, thawId)
-
-  emitRevocationEvent(
-    thaw.tenantId,
-    'multisig_thaw',
-    {
-      thawId,
-      agentId: thaw.agentId,
-      kind: thaw.kind,
-      approvals,
-      requiredQuorum: thaw.requiredQuorum,
-      epochAfterThaw: epochEvent.newEpoch,
-    },
-    thaw.agentId,
-  )
 
   return getThaw(thawId)!
 }
@@ -373,7 +476,15 @@ export function getThaw(thawId: string): ThawProposal | null {
     approvals,
     createdAt: row.created_at,
     completedAt: row.completed_at ?? undefined,
+    freezeId: row.freeze_id ?? undefined,
   }
+}
+
+// The agent's newest active freeze: the one that set the highest epoch.
+function newestActiveFreeze(tenantId: string, agentId: string): { freeze_id: string } | undefined {
+  return getDB().prepare(
+    `SELECT freeze_id FROM agent_freezes WHERE tenant_id = ? AND agent_id = ? AND active = 1 ORDER BY epoch_after_freeze DESC, rowid DESC LIMIT 1`,
+  ).get(tenantId, agentId) as { freeze_id: string } | undefined
 }
 
 function countApprovals(thawId: string): number {

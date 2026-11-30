@@ -13,6 +13,7 @@
 // ══════════════════════════════════════════════════════════════════════
 
 import { verifyEntityChain } from 'agent-passport-system'
+import { isAdmissiblePublicKeyHex } from '../../gateway/ed25519-admissibility.js'
 import type {
   DIDResolutionCacheEntry, EntityVerificationResult,
   PublicProofSurface,
@@ -99,6 +100,17 @@ export async function verifyEntityChainCached(
 ): Promise<EntityVerificationResult> {
   const result = await verifyEntityChain(did, entityLookup, { entityId: opts.entityId })
 
+  // GHSA-72cm-hhw9-f66f: a DID that resolves to a small-order or non-canonical key names no
+  // signer, because the pinned SDK verify accepts one signature for every message under it.
+  // Never report it verified and never cache it.
+  if (result.resolvedPublicKey && !isAdmissiblePublicKeyHex(result.resolvedPublicKey)) {
+    return {
+      ...result,
+      verified: false,
+      errors: [...(result.errors || []), 'Resolved public key is not an admissible Ed25519 key'],
+    }
+  }
+
   // Successful live resolve → populate cache for future calls.
   if (result.didResolutionStatus === 'live' && result.resolvedPublicKey) {
     opts.cache.put(did, result.resolvedPublicKey, opts.cacheTtlMs)
@@ -111,7 +123,7 @@ export async function verifyEntityChainCached(
     result.didResolutionStatus === 'failed'
   ) {
     const cached = opts.cache.get(did)
-    if (cached) {
+    if (cached && isAdmissiblePublicKeyHex(cached.publicKey)) {
       // Re-run entity lookup with the cached key; mark status cached.
       let entity: PublicProofSurface | null = null
       const errors: string[] = []

@@ -34,6 +34,7 @@
 // ══════════════════════════════════════════════════════════════════
 
 import { verifyReceipt } from 'agent-passport-system'
+import { isAdmissibleKeyMaterialHex } from '../ed25519-admissibility.js'
 import type { ActionReceipt } from 'agent-passport-system'
 import {
   getScopeAuthorizes,
@@ -139,6 +140,11 @@ export async function verifySinkOffline(
   // spine: it is what makes a gateway pre-check NOT the only gate. ──
   let signatureValid = false
   try {
+    // GHSA-72cm-hhw9-f66f: the pinned SDK verifyReceipt accepts a small-order key or R. Refuse
+    // such key material before believing the receipt signature.
+    if (!isAdmissibleKeyMaterialHex(trust.agentPublicKey, (receipt as { signature?: unknown }).signature)) {
+      throw new Error('inadmissible Ed25519 key material (small-order or non-canonical key or R)')
+    }
     const sig = verifyReceipt(receipt, trust.agentPublicKey)
     signatureValid = sig.valid === true
     if (!signatureValid) {

@@ -296,8 +296,12 @@ describe('multi-sig thaw: quorum required, single signer cannot thaw', () => {
   })
 
   it('a restore proposal keeps the quorum-2 floor and finalizes at 2', () => {
+    // A restore lifts a read_only freeze. 'thaw-target' is revoked by the zero_authority freezes
+    // above, and a revoked agent is never restored, so this uses its own frozen agent.
+    seedAgent('thaw-restore-target')
+    panicFreeze({ tenantId: TENANT, agentId: 'thaw-restore-target', mode: 'read_only', frozenBy: 'admin-solo' })
     const proposal = proposeThaw({
-      tenantId: TENANT, agentId: 'thaw-target', kind: 'restore', requiredQuorum: 2, proposedBy: 'admin-1',
+      tenantId: TENANT, agentId: 'thaw-restore-target', kind: 'restore', requiredQuorum: 2, proposedBy: 'admin-1',
     })
     assert.equal(proposal.requiredQuorum, 2)
     addThawApproval({ thawId: proposal.thawId, signer: 'admin-1' })
@@ -305,6 +309,30 @@ describe('multi-sig thaw: quorum required, single signer cannot thaw', () => {
     assert.equal(r2.quorumReached, true)
     const done = finalizeThaw({ thawId: proposal.thawId, finalizedBy: 'admin-2' })
     assert.equal(done.state, 'complete')
+    const row = getDB().prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+      .get(TENANT, 'thaw-restore-target') as any
+    assert.equal(row.status, 'active')
+  })
+
+  it('a restore never lifts a revocation: a revoked agent stays revoked and the thaw stays open', () => {
+    // 'thaw-target' is revoked (zero_authority freeze above).
+    const proposal = proposeThaw({
+      tenantId: TENANT, agentId: 'thaw-target', kind: 'restore', requiredQuorum: 2, proposedBy: 'admin-1',
+    })
+    addThawApproval({ thawId: proposal.thawId, signer: 'admin-1' })
+    addThawApproval({ thawId: proposal.thawId, signer: 'admin-2' })
+    assert.throws(() => finalizeThaw({ thawId: proposal.thawId, finalizedBy: 'admin-2' }), /only a frozen agent can be restored/)
+    const row = getDB().prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+      .get(TENANT, 'thaw-target') as any
+    assert.equal(row.status, 'revoked')
+    assert.notEqual(getThaw(proposal.thawId)!.state, 'complete')
+  })
+
+  it('a read_only freeze does not move a revoked agent to frozen', () => {
+    panicFreeze({ tenantId: TENANT, agentId: 'thaw-target', mode: 'read_only', frozenBy: 'admin-solo' })
+    const row = getDB().prepare(`SELECT status FROM agents WHERE tenant_id = ? AND agent_id = ?`)
+      .get(TENANT, 'thaw-target') as any
+    assert.equal(row.status, 'revoked')
   })
 })
 

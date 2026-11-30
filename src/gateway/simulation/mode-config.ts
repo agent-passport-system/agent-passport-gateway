@@ -12,7 +12,7 @@
 // the migration-safety posture the whole module exists to support.
 // ══════════════════════════════════════════════════════════════════
 
-import { getDB } from '../../db/schema.js'
+import { getDB, MODE_CONFIG_DDL } from '../../db/schema.js'
 import { type EnforcementMode, isEnforcementMode } from './modes.js'
 
 /** The posture every tenant starts in: evidence only, nothing blocked. */
@@ -29,20 +29,7 @@ export const DEFAULT_MODE: EnforcementMode = 'observe'
  * constraint is enforceable in SQLite (which treats NULLs as distinct).
  */
 export function initModeConfigTable(): void {
-  const db = getDB()
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS mode_config (
-      id TEXT PRIMARY KEY,
-      tenant_id TEXT NOT NULL,
-      workflow_id TEXT NOT NULL DEFAULT '',
-      mode TEXT NOT NULL DEFAULT 'observe',
-      updated_by TEXT,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(tenant_id, workflow_id)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_mode_config_tenant ON mode_config(tenant_id);
-  `)
+  getDB().exec(MODE_CONFIG_DDL)
 }
 
 interface ModeConfigRow {
@@ -84,8 +71,61 @@ export function resolveMode(tenantId: string, workflowId?: string | null): Enfor
   return DEFAULT_MODE
 }
 
+/** One configured mode and where it came from. */
+export interface ModeSetting {
+  mode: EnforcementMode
+  source: 'tenant' | 'default' | 'workflow'
+}
+
 /**
- * Set the mode for a tenant (workflow_id omitted) or a specific workflow.
+ * The modes an admission decision uses, or why the configuration could not supply them. `tenant`
+ * is the tenant's mode or the default, and is a floor. `workflow` is set when the request names a
+ * workflow that has its own row. A workflow mode can make a decision stricter, never looser.
+ */
+export type ModeResolution =
+  | { ok: true; tenant: ModeSetting; workflow: ModeSetting | null }
+  | { ok: false; reason: 'mode_config_unreadable' | 'mode_config_unsupported' }
+
+/**
+ * Resolve the modes for an admission decision in /evaluate. No configuration resolves to
+ * DEFAULT_MODE, so the documented default is unchanged. A configuration that cannot be read, or a
+ * stored row naming a mode this gateway does not support, is reported instead of being treated as
+ * observe: the caller fails closed. A tenant that chose enforce must not be relaxed by a read error,
+ * and since the caller names the workflow, a workflow row must not relax it either. The read-only
+ * mode routes use this too, so they report what admission does.
+ */
+export function resolveModeForAdmission(tenantId: string, workflowId?: string | null): ModeResolution {
+  let tenant: ModeSetting = { mode: DEFAULT_MODE, source: 'default' }
+  let workflow: ModeSetting | null = null
+  try {
+    const db = getDB()
+    const def = db.prepare(
+      `SELECT mode FROM mode_config WHERE tenant_id = ? AND workflow_id = ''`
+    ).get(tenantId) as { mode: string } | undefined
+    if (def) {
+      if (!isEnforcementMode(def.mode)) return { ok: false, reason: 'mode_config_unsupported' }
+      tenant = { mode: def.mode, source: 'tenant' }
+    }
+    const wf = (workflowId || '').trim()
+    if (wf) {
+      const row = db.prepare(
+        `SELECT mode FROM mode_config WHERE tenant_id = ? AND workflow_id = ?`
+      ).get(tenantId, wf) as { mode: string } | undefined
+      if (row) {
+        if (!isEnforcementMode(row.mode)) return { ok: false, reason: 'mode_config_unsupported' }
+        workflow = { mode: row.mode, source: 'workflow' }
+      }
+    }
+  } catch {
+    return { ok: false, reason: 'mode_config_unreadable' }
+  }
+  return { ok: true, tenant, workflow }
+}
+
+/**
+ * Set the mode for a tenant (workflow_id omitted) or a specific workflow. The route that calls this
+ * requires a tenant_admin key: the mode is control-plane policy, and a runtime key must not change
+ * the policy that governs it.
  * Upserts on the (tenant, workflow) slot. Returns the stored mode.
  */
 export function setMode(opts: {

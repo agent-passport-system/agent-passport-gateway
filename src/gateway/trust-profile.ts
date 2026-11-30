@@ -15,6 +15,7 @@
 // ══════════════════════════════════════════════════════════════════
 
 import type Database from 'better-sqlite3'
+import { LATEST_ROTATION_SQL } from './key-rotation.js'
 
 export interface AgentRow {
   id: string
@@ -148,20 +149,12 @@ export function buildAgentTrustProfile(opts: BuildTrustProfileOpts): TrustProfil
   const gradeComputedAt = dossier ? dossier.created_at : agent.created_at
 
   // Key rotation
-  const latestRotation = db.prepare(
-    `SELECT * FROM key_rotations WHERE tenant_id = ? AND agent_id = ? ORDER BY created_at DESC LIMIT 1`
-  ).get(tenantId, agentId) as any
+  const latestRotation = db.prepare(LATEST_ROTATION_SQL).get(tenantId, agentId) as any
 
-  if (latestRotation && latestRotation.state === 'announced' && latestRotation.mode === 'planned') {
-    const activationTime = new Date(latestRotation.activation_time)
-    if (new Date() >= activationTime) {
-      db.prepare(`UPDATE key_rotations SET state = 'activated', completed_at = datetime('now') WHERE id = ?`)
-        .run(latestRotation.id)
-      db.prepare(`UPDATE agents SET public_key = ? WHERE tenant_id = ? AND agent_id = ?`)
-        .run(latestRotation.new_key, tenantId, agentId)
-      latestRotation.state = 'activated'
-    }
-  }
+  // Read only. This builder serves the unauthenticated public trust routes, so it
+  // must not activate a planned rotation or write anything else. Activation is
+  // activateDuePlannedRotation (src/gateway/key-rotation.ts), called only from the
+  // authenticated POST /api/v1/key-rotation/activate.
 
   const keyRotation = latestRotation ? {
     mode: latestRotation.mode,
