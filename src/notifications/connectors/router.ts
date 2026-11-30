@@ -25,6 +25,7 @@ import express from 'express'
 import { randomUUID } from 'node:crypto'
 import { RateLimiterMemory } from 'rate-limiter-flexible'
 import { getDB } from '../../db/schema.js'
+import { placeWalletHold } from '../../payment-rails/wallet-holds.js'
 import { getEventBus } from '../../gateway/events.js'
 import type { Tenant } from '../../auth/api-keys.js'
 import {
@@ -133,10 +134,7 @@ async function cascadeRevokeAgent(
          WHERE tenant_id = ? AND (child_agent_id = ? OR parent_agent_id = ?)`,
     )
     .run(tenantId, agentId, agentId)
-  db.prepare(`UPDATE agent_wallets SET status = 'frozen' WHERE tenant_id = ? AND agent_id = ? AND status = 'active'`).run(
-    tenantId,
-    agentId,
-  )
+  placeWalletHold(db, { tenantId, agentId, kind: 'revocation', reason: 'agent revoked by identity provider' })
   const cascadeCount = (result.changes as number) || 0
   const revocationId = randomUUID()
   db.prepare(

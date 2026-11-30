@@ -16,6 +16,7 @@ import {
   canonicalize,
 } from 'agent-passport-system'
 import { canonicalLeafHash } from './merkle-backbone.js'
+import { isAdmissibleKeyMaterial } from '../ed25519-admissibility.js'
 import type { SignedBundle, BundleManifest } from './types.js'
 
 export interface BundleVerifyResult {
@@ -103,6 +104,12 @@ function verifyManifestSignature(
 
   const signingInput = `${headerB64}.${payloadB64}`
   const sig = Buffer.from(sigB64, 'base64url')
+
+  // GHSA-72cm-hhw9-f66f: Node crypto.verify accepts a small-order key or R. Refuse them first.
+  if (!/^[0-9a-fA-F]{64}$/.test(publicKeyHex)
+      || !isAdmissibleKeyMaterial(Uint8Array.from(Buffer.from(publicKeyHex, 'hex')), Uint8Array.from(sig))) {
+    return false
+  }
 
   try {
     const pubKey = crypto.createPublicKey({

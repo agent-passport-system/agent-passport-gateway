@@ -13,7 +13,7 @@
 import { Router } from 'express'
 import type { Tenant } from '../../auth/api-keys.js'
 import { isEnforcementMode, type EnforcementMode } from './modes.js'
-import { resolveMode, setMode, listModes } from './mode-config.js'
+import { resolveModeForAdmission, setMode, listModes } from './mode-config.js'
 import { computeMigrationMetric } from './migration-metric.js'
 import { simulatePolicy, type CandidatePolicy } from './engine.js'
 import { emitToEventSpine } from './event-spine.js'
@@ -21,20 +21,45 @@ import { SIMULATION_DISCLAIMER } from './disclaimer.js'
 
 export const simulationRouter = Router()
 
-// GET /api/v1/modes - list configured modes for the tenant (default + overrides)
+// Least to most restrictive. Used only to pick the reference mode for the read-only migration metric.
+const MODE_ORDER: EnforcementMode[] = ['observe', 'warn', 'approval', 'enforce', 'emergency']
+
+// GET /api/v1/modes - the tenant floor, the named workflow's mode and the configured rows.
+// active_mode is the tenant floor (configured or default), not the mode that will decide a given
+// request: that also depends on the workflow the request names and on the request's risk, so it
+// cannot be known without the request. A workflow row can only make a decision stricter. A
+// configuration that cannot be read or names an unsupported mode is reported as unavailable,
+// because admission blocks in that case.
 simulationRouter.get('/modes', (req: any, res) => {
   const tenant: Tenant = req.tenant
-  const active = resolveMode(tenant.id, (req.query.workflow_id as string) || null)
+  const workflowId = (req.query.workflow_id as string) || null
+  const resolution = resolveModeForAdmission(tenant.id, workflowId)
+  let configured: ReturnType<typeof listModes> | null = null
+  try { configured = listModes(tenant.id) } catch { configured = null }
+  if ('reason' in resolution) {
+    return res.json({ active_mode: null, status: 'unavailable', mode_error: resolution.reason, tenant_mode: null, workflow_mode: null, configured, workflow_id: workflowId })
+  }
   res.json({
-    active_mode: active,
-    configured: listModes(tenant.id),
-    workflow_id: (req.query.workflow_id as string) || null,
+    active_mode: resolution.tenant.mode,
+    status: resolution.tenant.source === 'tenant' ? 'configured' : 'default',
+    tenant_mode: resolution.tenant,
+    workflow_mode: resolution.workflow,
+    configured,
+    workflow_id: workflowId,
   })
 })
 
 // PUT /api/v1/modes - set the tenant default mode or a per-workflow override
 simulationRouter.put('/modes', (req: any, res) => {
   const tenant: Tenant = req.tenant
+  // The mode is control-plane policy over the runtime keys. A runtime key must not change the
+  // policy that governs it, in either direction, so every change needs a tenant_admin key.
+  if (tenant.key_class !== 'tenant_admin') {
+    return res.status(403).json({
+      error: 'Changing an enforcement mode requires a tenant_admin key. Runtime keys can read the mode but not change it.',
+      code: 'tenant_admin_required',
+    })
+  }
   const { mode, workflow_id } = req.body || {}
   if (!isEnforcementMode(mode)) {
     return res.status(400).json({
@@ -56,7 +81,14 @@ simulationRouter.get('/modes/migration-metric', (req: any, res) => {
   const tenant: Tenant = req.tenant
   const workflowId = (req.query.workflow_id as string) || null
   const windowDays = req.query.window_days ? parseInt(req.query.window_days as string, 10) : null
-  const currentMode = resolveMode(tenant.id, workflowId)
+  const resolution = resolveModeForAdmission(tenant.id, workflowId)
+  if ('reason' in resolution) {
+    return res.status(503).json({ error: 'The mode configuration is unavailable, so admission is blocking requests.', mode_error: resolution.reason })
+  }
+  // The stricter of the two configured modes is the one the metric measures against.
+  const currentMode = resolution.workflow && MODE_ORDER.indexOf(resolution.workflow.mode) > MODE_ORDER.indexOf(resolution.tenant.mode)
+    ? resolution.workflow.mode
+    : resolution.tenant.mode
   const metric = computeMigrationMetric({
     tenantId: tenant.id,
     workflowId,

@@ -9,6 +9,7 @@
 
 import { v4 as uuidv4 } from 'uuid'
 import { sign, verify, canonicalize } from 'agent-passport-system'
+import { isAdmissibleKeyMaterialHex } from '../../gateway/ed25519-admissibility.js'
 import type {
   IntentCard, IntentItem, IntentNetwork, NeedOfferMatch,
   RelevanceMatch, IntroRequest, IntroResponse, Digest, SearchOptions
@@ -58,6 +59,9 @@ export function createIntentCard(opts: {
 
 export function verifyIntentCard(card: IntentCard): boolean {
   const { signature, ...unsigned } = card
+  // GHSA-72cm-hhw9-f66f: refuse a small-order key or R before the pinned SDK verify. Note the key
+  // comes from the card itself, so a true result is integrity only, not authorship.
+  if (!isAdmissibleKeyMaterialHex(card.publicKey, signature)) return false
   return verify(canonicalize(unsigned), signature, card.publicKey)
 }
 

@@ -19,6 +19,7 @@
 // SDK-signed delegation, not in gateway state.
 
 import { createHash } from 'node:crypto'
+import { isAdmissibleKeyMaterialHex } from '../ed25519-admissibility.js'
 import {
   canonicalize,
   verifyDelegation,
@@ -268,6 +269,8 @@ export class DelegationContract {
     if (sig.version !== this._version) return false
     const expected = this.bindingHash()
     if (sig.bindingHash !== expected) return false
+    // GHSA-72cm-hhw9-f66f: the pinned SDK verify accepts a small-order key or R. Refuse them first.
+    if (!isAdmissibleKeyMaterialHex(sig.publicKey, sig.signature)) return false
     return sdkVerify(sig.bindingHash, sig.signature, sig.publicKey)
   }
 
@@ -305,11 +308,16 @@ export class DelegationContract {
     cachedRevocationState?: { revoked: boolean; checkedAt: string }
   }): { valid: boolean; errors: string[] } {
     const errors: string[] = []
-    const status = verifyDelegation(this._delegation, {
-      cachedRevocationState: opts?.cachedRevocationState,
-    })
-    if (!status.valid) {
-      errors.push(...status.errors.map(e => `delegation: ${e}`))
+    // GHSA-72cm-hhw9-f66f: refuse a small-order delegator key or R before the SDK verify accepts it.
+    if (!isAdmissibleKeyMaterialHex(this._delegation.delegatedBy, (this._delegation as any).signature)) {
+      errors.push('delegation: inadmissible Ed25519 key material')
+    } else {
+      const status = verifyDelegation(this._delegation, {
+        cachedRevocationState: opts?.cachedRevocationState,
+      })
+      if (!status.valid) {
+        errors.push(...status.errors.map(e => `delegation: ${e}`))
+      }
     }
     for (const role of this.missingSignatures()) {
       errors.push(`missing or invalid signature for owner role "${role}"`)
@@ -343,6 +351,9 @@ export class DelegationContract {
    * contract governs an auditable set of receipts.
    */
   bindReceipt(receipt: ActionReceipt, agentPublicKey: string): BoundReceiptRef {
+    if (!isAdmissibleKeyMaterialHex(agentPublicKey, (receipt as any).signature)) {
+      throw new Error('bindReceipt: the agent key or the receipt signature is inadmissible Ed25519 key material')
+    }
     if (receipt.delegationId !== this._delegation.delegationId) {
       throw new Error(
         `bindReceipt: receipt delegationId "${receipt.delegationId}" does not match contract delegation "${this._delegation.delegationId}"`,

@@ -24,13 +24,15 @@ import {
   customerKillPlaybooks,
   reviewFire,
   pendingReviews,
+  PlaybookAuthorityError,
   type PlaybookResponse,
   type PlaybookSubjectKind,
 } from './index.js'
+import { getScopeAuthorizes } from '../enforce.js'
 
 export const playbooksRouter = Router()
 
-playbooksRouter.post('/playbooks', (req: any, res) => {
+playbooksRouter.post('/playbooks', async (req: any, res) => {
   const tenant: Tenant = req.tenant
   const { name, trigger, authorized_responses, delegation_id, subject_kind, subject_id, ttl_hours } = req.body || {}
   if (!name || !trigger || !Array.isArray(authorized_responses) || !delegation_id || !subject_id) {
@@ -38,17 +40,27 @@ playbooksRouter.post('/playbooks', (req: any, res) => {
   }
   const subjectKind: PlaybookSubjectKind = subject_kind === 'agent' ? 'agent' : 'delegation'
   const responses: PlaybookResponse[] = authorized_responses
-  const pb = registerPlaybook({
-    tenantId: tenant.id,
-    name,
-    trigger,
-    authorizedResponses: responses,
-    delegationId: delegation_id,
-    subjectKind,
-    subjectId: subject_id,
-    ttlHours: typeof ttl_hours === 'number' ? ttl_hours : 24,
-  })
-  res.status(201).json(pb)
+  const scopeAuthorizes = await getScopeAuthorizes()
+  try {
+    const pb = registerPlaybook({
+      tenantId: tenant.id,
+      name,
+      trigger,
+      authorizedResponses: responses,
+      delegationId: delegation_id,
+      subjectKind,
+      subjectId: subject_id,
+      ttlHours: typeof ttl_hours === 'number' ? ttl_hours : 24,
+      scopeAuthorizes,
+    })
+    res.status(201).json(pb)
+  } catch (e) {
+    if (e instanceof PlaybookAuthorityError) {
+      return res.status(e.code === 'playbook_responses_invalid' ? 400 : 403).json({ error: e.message, code: e.code })
+    }
+    console.error('[playbooks] registration failed:', (e as Error).message)
+    return res.status(500).json({ error: 'Playbook registration failed' })
+  }
 })
 
 playbooksRouter.get('/playbooks/:id', (req: any, res) => {
@@ -58,21 +70,23 @@ playbooksRouter.get('/playbooks/:id', (req: any, res) => {
   res.json(pb)
 })
 
-playbooksRouter.post('/playbooks/fire', (req: any, res) => {
+playbooksRouter.post('/playbooks/fire', async (req: any, res) => {
   const tenant: Tenant = req.tenant
   const { trigger, response_scope, trigger_payload } = req.body || {}
   if (!trigger || !response_scope) {
     return res.status(400).json({ error: 'Required: trigger, response_scope' })
   }
+  const scopeAuthorizes = await getScopeAuthorizes()
   const result = fireResponse({
     tenantId: tenant.id,
     trigger,
     responseScope: response_scope,
     triggerPayload: trigger_payload ?? null,
+    scopeAuthorizes,
   })
-  // A refusal (no live signed playbook) is a 409, not a server error: the
-  // request is well-formed, the authority simply is not there.
-  if (!result.fired) return res.status(409).json({ fired: false, reason: result.reason })
+  // A refusal (no live signed playbook, or none whose delegated authority holds) is a 409, not a
+  // server error: the request is well-formed, the authority simply is not there.
+  if (!result.fired) return res.status(409).json({ fired: false, reason: result.reason, ...(result.code ? { code: result.code } : {}) })
   res.status(201).json(result)
 })
 

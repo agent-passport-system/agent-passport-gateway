@@ -32,7 +32,7 @@
  *   the call site exists and is exercised by tests.
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { getGatewayIdentity } from '../identity.js'
 
 // The benign verbs a governance automation may exercise. NON-wideable: the root
@@ -141,10 +141,10 @@ let _govRoot: { delegationId: string; raw: any } | null = null
 
 function governanceRootKey(): string {
   if (!_govRootPrivKey) {
-    // 32-byte hex seed, ephemeral per process. The SDK accepts a hex private key.
-    _govRootPrivKey = createHash('sha256')
-      .update('gc2-governance-root:' + getGatewayIdentity().publicKeyHex)
-      .digest('hex')
+    // 32-byte hex seed, random per process. The SDK accepts a hex private key.
+    // Never derive it from public data: an earlier version hashed the gateway
+    // public key, so anyone could compute this private key.
+    _govRootPrivKey = randomBytes(32).toString('hex')
   }
   return _govRootPrivKey
 }
