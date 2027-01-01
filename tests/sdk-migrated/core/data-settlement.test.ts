@@ -14,6 +14,9 @@ import {
 import type { DataAccessReceipt } from 'agent-passport-system'
 import type { ContributionLedger } from '../../../src/sdk-migrated/core/data-contribution.js'
 
+// Inside every 2026 period below, so the result doesn't depend on today's date.
+const RECORD_TIME = '2026-06-15T12:00:00.000Z'
+
 function makeAccessReceipt(
   sourceReceiptId: string,
   agentId: string,
@@ -43,7 +46,7 @@ function makeAccessReceipt(
       auditVisibility: 'source_and_principal',
       revocable: true,
     },
-    timestamp: timestamp || new Date().toISOString(),
+    timestamp: timestamp || RECORD_TIME,
     gatewayId: 'gateway_1',
     gatewayPublicKey: 'gw_pub',
     gatewaySignature: 'gw_sig',

@@ -37,6 +37,9 @@ const TERMS_FREE: DataTerms = {
 }
 
 let receiptCounter = 0
+// Inside every 2026 period below, so the result doesn't depend on today's date.
+const RECORD_TIME = '2026-06-15T12:00:00.000Z'
+
 function mockReceipt(overrides: Partial<DataAccessReceipt> = {}): DataAccessReceipt {
   receiptCounter++
   return {
@@ -53,7 +56,7 @@ function mockReceipt(overrides: Partial<DataAccessReceipt> = {}): DataAccessRece
     accessMethod: 'api_call',
     declaredPurpose: 'analyze',
     termsAtAccessTime: TERMS_PER_ACCESS,
-    timestamp: new Date().toISOString(),
+    timestamp: RECORD_TIME,
     gatewayId: 'gw_001',
     gatewayPublicKey: 'gw_pubkey',
     gatewaySignature: 'gw_sig',
